@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.renpho-ble-scale</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/path/to/renpho-ble-scale/renpho_daemon.sh</string>
+    </array>
+
+    <!-- Launch daily at 4:55 AM. Script enters watch mode at 5:00 and exits at 10:00. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>4</integer>
+        <key>Minute</key>
+        <integer>55</integer>
+    </dict>
+
+    <!-- Do NOT use KeepAlive — the script exits intentionally at 10 AM.
+         launchd will re-launch it tomorrow at 4:55 AM. -->
+
+    <key>StandardOutPath</key>
+    <string>/tmp/renpho-ble-scale-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/renpho-ble-scale-stderr.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>/Users/kalebcole</string>
+        <key>RENPHO_SCALE_MAC</key>
+        <string>YOUR_SCALE_UUID_HERE</string>
+    </dict>
+</dict>
+</plist>
