@@ -4,9 +4,9 @@ Phone-free weight tracking for Renpho smart scales on macOS.
 
 ## The Problem
 
-Every smart scale in 2026 requires a phone app. Step on the scale, wait for Bluetooth to sync, watch an ad, dismiss a notification, scroll past upsells — just to log a number. If you forget your phone, the measurement is lost. If the app updates and breaks, tough luck.
+My Renpho smart scale that i got on amazon for $25 requires a phone app to track my weight. Step on the scale, wait for Bluetooth to sync, watch an ad, dismiss a notification, scroll past upsells — just to log a number. If you forget your phone, the measurement is lost. If the app updates and breaks, tough luck.
 
-I wanted to weigh myself every morning without ever touching my phone. Just step on the scale, step off, done. The data should appear in my system automatically.
+i want to remove the dependency of my phone in the morning
 
 ## The Solution
 
