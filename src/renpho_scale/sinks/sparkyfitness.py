@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from decimal import Decimal, DecimalException
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -167,7 +167,9 @@ def _contains(items: object, payload: dict) -> bool:
     )
 
 
-def _matches_entry_date(value: object, expected_day: str) -> bool:
+def _matches_entry_date(
+    value: object, expected_day: str, local_timezone: tzinfo | None = None
+) -> bool:
     if not isinstance(value, str):
         return False
     if PLAIN_DAY.fullmatch(value):
@@ -178,16 +180,19 @@ def _matches_entry_date(value: object, expected_day: str) -> bool:
         stamp = datetime.fromisoformat(value)
     except ValueError:
         return False
-    day = stamp.date()
-    if stamp.tzinfo is not None:
+    if stamp.date().isoformat() == expected_day:
+        return True
+    if stamp.utcoffset() is None:
+        return False
+    for zone in (UTC, local_timezone):
+        if zone is None:
+            continue
         try:
-            if stamp.astimezone(UTC).date() != day:
-                # The driver can represent the same instant on either
-                # calendar day. Do not infer the original date in this case.
+            if stamp.astimezone(zone).date().isoformat() == expected_day:
                 return True
         except OverflowError:
-            return True
-    return day.isoformat() == expected_day
+            continue
+    return False
 
 
 def _matches_weight(value: object, expected_kg: float) -> bool:
@@ -202,7 +207,9 @@ def _matches_weight(value: object, expected_kg: float) -> bool:
         return False
 
 
-def _processed_weight(item: object, payload: dict) -> bool:
+def _processed_weight(
+    item: object, payload: dict, local_timezone: tzinfo | None
+) -> bool:
     if not isinstance(item, dict) or set(item) != {"type", "status", "data"}:
         return False
     if item["type"] != "weight" or item["status"] != "success":
@@ -213,7 +220,7 @@ def _processed_weight(item: object, payload: dict) -> bool:
         and ("weight" not in row or _matches_weight(row["weight"], payload["value"]))
         and (
             "entry_date" not in row
-            or _matches_entry_date(row["entry_date"], payload["date"])
+            or _matches_entry_date(row["entry_date"], payload["date"], local_timezone)
         )
     )
 
@@ -225,6 +232,8 @@ def _write_error(error: object) -> bool:
 
 
 class SparkyFitnessSink:
+    uses_daemon_timezone = True
+
     def __init__(
         self,
         name: str,
@@ -240,6 +249,7 @@ class SparkyFitnessSink:
         runner: Callable = subprocess.run,
         platform: str | None = None,
         clock: Callable[[], datetime] | None = None,
+        local_timezone: tzinfo | None = None,
     ):
         self.name = name
         self._url = _base_url(base_url)
@@ -253,6 +263,7 @@ class SparkyFitnessSink:
         self._timeout = timeout_seconds
         self._source = source
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._local_timezone = local_timezone
         self._key = _load_key(
             config_dir=config_dir,
             api_key_file=api_key_file,
@@ -342,7 +353,7 @@ class SparkyFitnessSink:
             if (
                 not skipped
                 and len(processed) == 1
-                and _processed_weight(processed[0], payload)
+                and _processed_weight(processed[0], payload, self._local_timezone)
             ):
                 return SyncOk()
             return self._retry("unexpected response")

@@ -3,16 +3,18 @@ import json
 import secrets
 import socket
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from urllib.error import URLError
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from renpho_scale import ScaleError, cli
+from renpho_scale.daemon.config import Config, SinkConfig
 from renpho_scale.daemon.sync import (
     DayReading,
     HealthResult,
@@ -20,6 +22,7 @@ from renpho_scale.daemon.sync import (
     SyncPermanent,
     SyncRetryable,
     SyncSink,
+    build_sinks,
 )
 from renpho_scale.sinks.sparkyfitness import SparkyFitnessSink, redact
 
@@ -189,7 +192,6 @@ def test_response_mapping(endpoint, credential, status, body, expected):
         {"weight": "63.13", "entry_date": "2030-01-02"},
         {"weight": 63.11, "entry_date": "2030-01-02T00:00:00.000Z"},
         {"weight": "63.1200", "entry_date": "2030-01-02 12:00:00"},
-        {"weight": 63.12, "entry_date": "2030-01-03T00:30:00+02:00"},
         {"id": "example-row"},
     ],
 )
@@ -198,6 +200,58 @@ def test_processed_weight_accepts_valid_driver_variations(endpoint, credential, 
         "processed": [{"type": "weight", "status": "success", "data": row}]
     }
     assert asyncio.run(_sink(endpoint).push(READING)) == SyncOk()
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "accepted"),
+    [
+        ("2030-01-04T23:30:00-03:00", False),
+        ("2030-01-03T00:30:00+02:00", True),
+        ("2030-01-02T23:30:00-03:00", True),
+        ("2030-01-03T12:00:00Z", False),
+        ("2030-01-03T01:00:00", False),
+        ("9999-12-31T23:30:00-03:00", False),
+    ],
+)
+def test_processed_timestamp_must_identify_the_submitted_day(
+    endpoint, credential, timestamp, accepted
+):
+    endpoint[1].response = {
+        "processed": [
+            {"type": "weight", "status": "success", "data": {"entry_date": timestamp}}
+        ]
+    }
+    expected = SyncOk() if accepted else SyncRetryable("unexpected response")
+    assert asyncio.run(_sink(endpoint).push(READING)) == expected
+
+
+@pytest.mark.parametrize(
+    ("zone", "timestamp"),
+    [
+        (None, "2030-01-03T03:00:00Z"),
+        ("Australia/Sydney", "2030-01-01T22:30:00Z"),
+    ],
+)
+def test_processed_timestamp_can_match_the_daemon_timezone(
+    endpoint, credential, zone, timestamp
+):
+    settings = SinkConfig(
+        "example",
+        "sparkyfitness",
+        options={"base_url": endpoint[0], "api_key_env": ENV},
+    )
+    config = Config(sinks=(settings,))
+    if zone is not None:
+        config = replace(config, timezone=ZoneInfo(zone))
+    (sink,) = build_sinks(config)
+    endpoint[1].response = {
+        "processed": [
+            {"type": "weight", "status": "success", "data": {"entry_date": timestamp}}
+        ]
+    }
+    assert asyncio.run(sink.push(READING)) == SyncOk()
+    endpoint[1].response["processed"][0]["data"]["entry_date"] = timestamp[:-1]
+    assert asyncio.run(sink.push(READING)) == SyncRetryable("unexpected response")
 
 
 @pytest.mark.parametrize(
