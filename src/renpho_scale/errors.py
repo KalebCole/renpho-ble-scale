@@ -38,6 +38,11 @@ ERRORS = {
         "Cannot read the JSONL measurements file.",
         "Check the configured input path and read permissions.",
     ),
+    "daemon_export_failed": (
+        7,
+        "Cannot append to the JSONL export file.",
+        "Check the configured output, its permissions and any changes to the file.",
+    ),
     "daemon_store_failed": (
         7,
         "Cannot open or update the daemon store.",
