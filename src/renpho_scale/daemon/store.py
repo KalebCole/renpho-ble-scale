@@ -2,10 +2,11 @@
 
 import json
 import os
+import secrets
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Self
@@ -47,6 +48,36 @@ MIGRATIONS = (
         )
         """,
     ),
+    (
+        """
+        CREATE TABLE sync_outbox (
+            sink TEXT NOT NULL,
+            local_date TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            reading_id INTEGER NOT NULL REFERENCES readings(id),
+            value REAL NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'synced', 'failed')),
+            attempts INTEGER NOT NULL,
+            next_attempt_at TEXT,
+            last_error TEXT,
+            synced_value TEXT,
+            updated_at TEXT NOT NULL,
+            lease_until TEXT,
+            claim_token TEXT,
+            UNIQUE(sink, local_date, metric)
+        )
+        """,
+        "CREATE INDEX sync_due ON sync_outbox (sink, status, next_attempt_at)",
+        """
+        CREATE TABLE sync_log (
+            sink TEXT NOT NULL,
+            local_date TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            ts TEXT NOT NULL
+        )
+        """,
+    ),
 )
 
 
@@ -76,6 +107,19 @@ class ImportState:
     size: int
 
 
+@dataclass(frozen=True)
+class SyncJob:
+    sink: str
+    local_date: date
+    metric: Literal["weight"]
+    reading_id: int
+    value: float = field(repr=False)
+    attempts: int
+    measured_at: datetime
+    source: str
+    claim_token: str = field(repr=False)
+
+
 @dataclass
 class Counts:
     seen: int = 0
@@ -103,11 +147,13 @@ class Store:
         *,
         tolerance_seconds: float = 600,
         clock: Clock = utc_now,
+        sync_sinks: tuple[str, ...] = (),
     ):
         self.path = path.expanduser().resolve()
         self.timezone = timezone
         self.tolerance_seconds = tolerance_seconds
         self.clock = clock
+        self._sync_sinks = sync_sinks
         _make_private_dirs(self.path.parent)
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -212,6 +258,11 @@ class Store:
                     _utc_text(self.clock()),
                 ),
             )
+            if cursor.rowcount and self._sync_sinks:
+                first = self.first_reading(local_day)
+                now = _utc_text(self.clock())
+                for sink in self._sync_sinks:
+                    self._queue_day(sink, first, now)
             return cursor.rowcount == 1
 
     def _has_match(
@@ -263,6 +314,182 @@ class Store:
 
     def count(self) -> int:
         return self._db.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
+
+    def prepare_sync(self, sinks: dict[str, int], now: datetime) -> None:
+        """Enable enqueue-on-insert and seed each sink's recent local days."""
+        self._sync_sinks = tuple(sinks)
+        today = now.astimezone(self.timezone).date()
+        timestamp = _utc_text(now)
+        with self._transaction():
+            for sink, days in sinks.items():
+                # Retain queued days outside the seed period and reconcile them
+                # too, for example after another process backfills a reading.
+                since = (
+                    date.fromordinal(max(1, today.toordinal() - (days - 1))).isoformat()
+                    if days
+                    else ""
+                )
+                rows = self._db.execute(
+                    """
+                    SELECT local_date FROM readings
+                    WHERE ? != '' AND local_date BETWEEN ? AND ?
+                    UNION SELECT local_date FROM sync_outbox WHERE sink = ?
+                    """,
+                    (since, since, today.isoformat(), sink),
+                ).fetchall()
+                for (day,) in rows:
+                    self._queue_day(sink, self.first_reading(day), timestamp)
+
+    def _queue_day(self, sink: str, reading: sqlite3.Row, now: str) -> None:
+        self._db.execute(
+            """
+            INSERT INTO sync_outbox (
+                sink, local_date, metric, reading_id, value, status, attempts,
+                next_attempt_at, updated_at
+            ) VALUES (?, ?, 'weight', ?, ?, 'pending', 0, ?, ?)
+            ON CONFLICT(sink, local_date, metric) DO UPDATE SET
+                reading_id = excluded.reading_id,
+                value = excluded.value,
+                status = CASE WHEN value != excluded.value THEN 'pending' ELSE status END,
+                attempts = CASE WHEN value != excluded.value THEN 0 ELSE attempts END,
+                next_attempt_at = CASE WHEN value != excluded.value
+                    THEN excluded.next_attempt_at ELSE next_attempt_at END,
+                last_error = CASE WHEN value != excluded.value THEN NULL ELSE last_error END,
+                updated_at = excluded.updated_at
+            WHERE reading_id != excluded.reading_id
+            """,
+            (
+                sink,
+                reading["local_date"],
+                reading["id"],
+                reading["weight_kg"],
+                now,
+                now,
+            ),
+        )
+
+    def claim_sync(self, sink: str, cutoff: datetime, now: datetime) -> SyncJob | None:
+        """Lease one due row so another worker cannot push it concurrently."""
+        with self._transaction():
+            row = self._db.execute(
+                """
+                SELECT o.*, r.measured_at_utc, r.source
+                FROM sync_outbox AS o JOIN readings AS r ON r.id = o.reading_id
+                WHERE o.sink = ? AND o.status = 'pending' AND o.next_attempt_at <= ?
+                    AND (o.lease_until IS NULL OR o.lease_until <= ?)
+                ORDER BY o.next_attempt_at, o.local_date, o.metric LIMIT 1
+                """,
+                (sink, _utc_text(cutoff), _utc_text(now)),
+            ).fetchone()
+            if row is None:
+                return None
+            token = secrets.token_urlsafe(16)
+            self._db.execute(
+                """
+                UPDATE sync_outbox SET lease_until = ?, claim_token = ?
+                WHERE sink = ? AND local_date = ? AND metric = ?
+                """,
+                (
+                    _utc_text(now + timedelta(minutes=5)),
+                    token,
+                    sink,
+                    row["local_date"],
+                    row["metric"],
+                ),
+            )
+            return SyncJob(
+                sink,
+                date.fromisoformat(row["local_date"]),
+                row["metric"],
+                row["reading_id"],
+                row["value"],
+                row["attempts"],
+                datetime.fromisoformat(row["measured_at_utc"]),
+                row["source"],
+                token,
+            )
+
+    def finish_sync(
+        self,
+        job: SyncJob,
+        status: Literal["pending", "synced", "failed"],
+        now: datetime,
+        *,
+        next_attempt: datetime | None = None,
+        error_code: str | None = None,
+    ) -> bool:
+        key = (job.sink, job.local_date.isoformat(), job.metric)
+        timestamp = _utc_text(now)
+        with self._transaction():
+            # A backfill can change the counted value while push is in flight.
+            # Keep the newer row pending when that happens.
+            changed = (
+                self._db.execute(
+                    """
+                UPDATE sync_outbox SET
+                    status = ?, attempts = attempts + 1, next_attempt_at = ?, last_error = ?,
+                    synced_value = CASE WHEN ? = 'synced' THEN ? ELSE synced_value END,
+                    updated_at = ?
+                WHERE sink = ? AND local_date = ? AND metric = ?
+                    AND reading_id = ? AND claim_token = ?
+                """,
+                    (
+                        status,
+                        None if next_attempt is None else _utc_text(next_attempt),
+                        error_code,
+                        status,
+                        str(job.value),
+                        timestamp,
+                        *key,
+                        job.reading_id,
+                        job.claim_token,
+                    ),
+                ).rowcount
+                == 1
+            )
+            self._db.execute(
+                """
+                UPDATE sync_outbox SET lease_until = NULL, claim_token = NULL
+                WHERE sink = ? AND local_date = ? AND metric = ? AND claim_token = ?
+                """,
+                (*key, job.claim_token),
+            )
+            outcome = {"pending": "retryable", "synced": "synced", "failed": "failed"}
+            self._db.execute(
+                "INSERT INTO sync_log (sink, local_date, metric, outcome, ts) VALUES (?, ?, ?, ?, ?)",
+                (*key, outcome[status] if changed else "superseded", timestamp),
+            )
+            return changed
+
+    def sync_status(self, sink: str) -> dict[str, int]:
+        counts = dict.fromkeys(("pending", "synced", "failed"), 0)
+        counts.update(
+            self._db.execute(
+                "SELECT status, COUNT(*) FROM sync_outbox WHERE sink = ? GROUP BY status",
+                (sink,),
+            )
+        )
+        return counts
+
+    def retry_sync(self, sink: str, day: date | None = None) -> int:
+        local_date = None if day is None else day.isoformat()
+        now = _utc_text(self.clock())
+        with self._transaction():
+            rows = self._db.execute(
+                """
+                UPDATE sync_outbox SET
+                    status = 'pending', attempts = 0, next_attempt_at = ?,
+                    last_error = NULL, updated_at = ?
+                WHERE sink = ? AND status = 'failed' AND (? IS NULL OR local_date = ?)
+                RETURNING local_date, metric
+                """,
+                (now, now, sink, local_date, local_date),
+            ).fetchall()
+            self._db.executemany(
+                "INSERT INTO sync_log (sink, local_date, metric, outcome, ts) VALUES (?, ?, ?, 'requeued', ?)",
+                [(sink, day, metric, now) for day, metric in rows],
+            )
+            return len(rows)
 
     def import_state(self, path: Path) -> ImportState | None:
         row = self._db.execute(

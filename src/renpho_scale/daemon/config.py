@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..errors import ScaleError
 from ..protocol import Unit
+from .sync import SINK_TYPES
 
 DEFAULT_CONFIG = Path("~/.config/renpho-ble-daemon/config.toml")
 DEFAULT_STORE = Path("~/.local/share/renpho-ble-daemon/readings.sqlite")
@@ -67,6 +68,15 @@ class ImportConfig:
 
 
 @dataclass(frozen=True)
+class SinkConfig:
+    name: str
+    type: str
+    enabled: bool = True
+    backfill_days: int = 30
+    options: dict = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
 class Config:
     store_path: Path = DEFAULT_STORE
     timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo(DEFAULT_TIMEZONE))
@@ -75,6 +85,8 @@ class Config:
     device: str | None = None
     import_config: ImportConfig = ImportConfig()
     dedupe_tolerance_seconds: float = 600
+    sinks: tuple[SinkConfig, ...] = ()
+    config_dir: Path = Path(".")
 
 
 def _section(data: dict, key: str) -> dict:
@@ -118,6 +130,47 @@ def _path(value: str, base: Path) -> Path:
     return base / Path(value).expanduser()
 
 
+def _sinks(tables: object) -> tuple[SinkConfig, ...]:
+    if not isinstance(tables, list):
+        raise ScaleError("invalid_request", "Expected an array of sink tables.")
+    sinks = []
+    names = set()
+    for table in tables:
+        if not isinstance(table, dict):
+            raise ScaleError("invalid_request", "Expected a sink table.")
+        name, kind = table.get("name"), table.get("type")
+        enabled, days = table.get("enabled", True), table.get("backfill_days", 30)
+        if (
+            not isinstance(name, str)
+            or not name
+            or not all(c.isascii() and (c.isalnum() or c in "_-") for c in name)
+        ):
+            raise ScaleError(
+                "invalid_request",
+                "Sink names must use letters, digits, underscores or hyphens.",
+            )
+        if name in names:
+            raise ScaleError("invalid_request", "Sink names must be unique.")
+        if not isinstance(kind, str) or kind not in SINK_TYPES:
+            raise ScaleError("invalid_request", "Unknown sink type.")
+        if type(enabled) is not bool or type(days) is not int or days < 0:
+            raise ScaleError(
+                "invalid_request", "Invalid sink enabled or backfill_days setting."
+            )
+        if "api_key" in table:
+            raise ScaleError(
+                "invalid_request", "Inline sink credentials are not supported."
+            )
+        names.add(name)
+        options = {
+            key: value
+            for key, value in table.items()
+            if key not in {"name", "type", "enabled", "backfill_days"}
+        }
+        sinks.append(SinkConfig(name, kind, enabled, days, options))
+    return tuple(sinks)
+
+
 def load_config(path: Path | None = None) -> Config:
     """Load defaults plus known settings. Leave unknown TOML sections alone."""
     try:
@@ -158,6 +211,8 @@ def load_config(path: Path | None = None) -> Config:
             dedupe_tolerance_seconds=_seconds(
                 data.get("dedupe_tolerance_seconds", 600), allow_zero=True
             ),
+            sinks=_sinks(data.get("sinks", [])),
+            config_dir=location.parent,
         )
     except (
         OSError,
