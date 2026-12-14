@@ -274,8 +274,9 @@ on entry, at the configured interval, and once at the end of quiet hours.
 `daemon import` can run at any time and uses the configured path if no path is
 given. A JSONL measurements file has one object per line, with an offset-aware
 ISO 8601 `timestamp`, numeric `weight`, and optional integer `impedance`.
-The importer reads complete lines only, resumes at the last consumed byte,
-and leaves the input file unchanged.
+The importer reads complete lines only and leaves the input file unchanged.
+It resumes at the last consumed byte after checking the consumed prefix,
+and rereads the file if it was replaced, shortened, or rewritten in place.
 
 The store keeps kilograms, UTC timestamps, and dates in the configured time
 zone. A day's counted reading is its earliest one. Live readings deduplicate
