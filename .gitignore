@@ -12,3 +12,6 @@ logs/
 *.egg-info/
 build/
 dist/
+
+# Diagnostic captures can contain personal readings.
+*.jsonl

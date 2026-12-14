@@ -7,6 +7,7 @@ import pytest
 from conftest import FRAMES
 
 from renpho_scale import Device, Measurement, cli
+from renpho_scale.model import FrameEvent
 
 
 @pytest.mark.parametrize(
@@ -61,8 +62,8 @@ def test_device_alias_and_measure_unit(monkeypatch, capsys):
         assert (timeout, device) == (2, "R-A009")
         return [Device("scale-synthetic", "R-A009")]
 
-    async def measure(timeout, *, device):
-        assert (timeout, device) == (60, "scale-synthetic")
+    async def measure(timeout, *, device, unit, on_frame):
+        assert (timeout, device, unit, on_frame) == (60, "scale-synthetic", "lb", None)
         return Measurement(
             Device(device, "R-A009"), 35.94, None, datetime(2030, 1, 1, tzinfo=UTC)
         )
@@ -81,6 +82,7 @@ def test_device_alias_and_measure_unit(monkeypatch, capsys):
         "weight": 79.23,
         "unit": "lb",
         "stable": True,
+        "source": "live_lock",
         "impedance_ohm": None,
         "measured_at": "2030-01-01T00:00:00+00:00",
     }
@@ -93,8 +95,8 @@ def test_watch_emits_one_json_line_per_lock_and_closes_on_sigterm(monkeypatch, c
 
     closed = []
 
-    async def watch(timeout, *, device):
-        assert (timeout, device) == (None, None)
+    async def watch(timeout, *, device, unit, on_frame):
+        assert (timeout, device, unit, on_frame) == (None, None, "lb", None)
         reading = Measurement(
             Device("scale-synthetic", "R-A009"),
             35.94,
@@ -115,3 +117,56 @@ def test_watch_emits_one_json_line_per_lock_and_closes_on_sigterm(monkeypatch, c
     assert len(output) == 2
     assert all(line["ok"] and line["operation"] == "watch" for line in output)
     assert closed == [True]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_measure_raw_frames_are_present_on_success_and_failure(
+    monkeypatch, capsys, fails
+):
+    from renpho_scale import ScaleError
+
+    async def measure(timeout, *, device, unit, on_frame):
+        assert unit == "kg"
+        on_frame(FrameEvent(1, "tx", 0.1, FRAMES["start_kg"].hex()))
+        on_frame(FrameEvent(1, "rx", 1.5, "abcd"))
+        if fails:
+            raise ScaleError("timeout")
+        return Measurement(
+            Device("synthetic", "R-A009"),
+            35.81,
+            None,
+            datetime(2030, 1, 1, tzinfo=UTC),
+            "stored",
+        )
+
+    monkeypatch.setattr(cli, "measure", measure)
+    assert cli.main(["measure", "--unit", "kg", "--raw"]) == (5 if fails else 0)
+    envelope = json.loads(capsys.readouterr().out)
+    frames = envelope["frames"] if fails else envelope["result"]["frames"]
+    assert frames == [
+        {"session": 1, "direction": "rx", "elapsed_ms": 1.5, "hex": "abcd"}
+    ]
+    if not fails:
+        assert envelope["result"]["source"] == "stored"
+
+
+def test_watch_raw_keeps_frames_separate_from_readings(monkeypatch, capsys):
+    async def watch(timeout, *, device, unit, on_frame):
+        on_frame(FrameEvent(1, "rx", 1.0, FRAMES["extended"].hex()))
+        yield Measurement(
+            Device("synthetic", "R-A009"),
+            35.94,
+            487,
+            datetime(2030, 1, 1, tzinfo=UTC),
+            "extended",
+        )
+        on_frame(FrameEvent(2, "rx", 0.0, "abcd"))
+
+    monkeypatch.setattr(cli, "watch", watch)
+    assert cli.main(["watch", "--raw"]) == 0
+    frames = [
+        json.loads(line)["result"] for line in capsys.readouterr().out.splitlines()
+    ]
+    assert frames[0]["event"] == frames[2]["event"] == "frame"
+    assert frames[2]["session"] == 2
+    assert frames[1]["source"] == "extended"

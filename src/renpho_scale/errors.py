@@ -15,7 +15,7 @@ ERRORS = {
     ),
     "timeout": (
         5,
-        "No final weight lock arrived before the deadline.",
+        "No usable reading arrived before the deadline.",
         "Start the command before stepping on and stand still until the display locks.",
     ),
     "session_failed": (
@@ -27,6 +27,11 @@ ERRORS = {
         6,
         "The peripheral lacks the expected Renpho GATT characteristics.",
         "Select the R-A009 Mini with --device.",
+    ),
+    "output_failed": (
+        7,
+        "Cannot write the capture file.",
+        "Choose a new path in a writable directory.",
     ),
     "internal": (
         9,

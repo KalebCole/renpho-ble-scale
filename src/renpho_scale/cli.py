@@ -6,9 +6,11 @@ import json
 import signal
 import sys
 from contextlib import aclosing
+from dataclasses import asdict
 from importlib.metadata import version
 
 from . import ScaleError, discover, measure, watch
+from .capture import record_capture
 from .model import Measurement
 from .protocol import NOTIFY_UUID, SERVICE_UUID, WRITE_UUID, FrameError, decode
 from .transport import doctor
@@ -20,6 +22,7 @@ OPERATIONS = {
     "discover": "devices",
     "measure": "measure",
     "watch": "watch",
+    "capture": "capture",
     "decode": "decode",
     "spec": "spec",
 }
@@ -47,16 +50,28 @@ def _parser() -> Parser:
         aliases = ["discover"] if name == "devices" else []
         sub = commands.add_parser(name, aliases=aliases, allow_abbrev=False)
         sub.add_argument("--json", action="store_true", help="emit JSON (the default)")
-        if name in ("devices", "measure", "watch"):
-            default = {"devices": 10, "measure": 60, "watch": None}[name]
+        if name in ("devices", "measure", "watch", "capture"):
+            default = {"devices": 10, "measure": 60, "watch": None, "capture": 60}[name]
             sub.add_argument(
                 "--timeout", type=float, default=default, metavar="SECONDS"
             )
             sub.add_argument(
                 "--device", help="opaque device ID, advertised name or native address"
             )
+        if name in ("measure", "watch", "capture"):
+            sub.add_argument("--unit", choices=("kg", "lb"), default="lb")
         if name in ("measure", "watch"):
-            sub.add_argument("--unit", choices=("kg", "lb"), default="kg")
+            sub.add_argument(
+                "--raw", action="store_true", help="include raw notification bytes"
+            )
+        if name == "capture":
+            sub.add_argument(
+                "--output",
+                "--out",
+                required=True,
+                metavar="FILE",
+                help="new JSONL file (device identifiers omitted)",
+            )
         if name == "decode":
             sub.add_argument(
                 "hex", help="one frame as contiguous or space-separated hex"
@@ -64,7 +79,9 @@ def _parser() -> Parser:
     return parser
 
 
-def _emit(operation: str, *, result=None, error: ScaleError | None = None) -> None:
+def _emit(
+    operation: str, *, result=None, error: ScaleError | None = None, frames=None
+) -> None:
     if error is None:
         envelope = {"ok": True, "operation": operation, "result": result}
     else:
@@ -73,6 +90,8 @@ def _emit(operation: str, *, result=None, error: ScaleError | None = None) -> No
             "operation": operation,
             "error": {"code": error.code, "message": str(error), "hint": error.hint},
         }
+    if frames is not None:
+        envelope["frames"] = frames
     print(json.dumps(envelope, separators=(",", ":"), allow_nan=False), flush=True)
 
 
@@ -82,6 +101,7 @@ def _measurement(reading: Measurement, unit: str) -> dict:
         "weight": reading.weight_kg if unit == "kg" else reading.weight_lb,
         "unit": unit,
         "stable": True,
+        "source": reading.source,
         "impedance_ohm": reading.impedance_ohm,
         "measured_at": reading.measured_at.isoformat(),
     }
@@ -99,11 +119,22 @@ async def _watch(args) -> None:
             interrupted = True
             task.cancel()
 
+    def on_frame(frame):
+        if frame.direction == "rx":
+            _emit("watch", result={"event": "frame", **asdict(frame)})
+
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop)
         signals.append(signum)
     try:
-        async with aclosing(watch(args.timeout, device=args.device)) as stream:
+        async with aclosing(
+            watch(
+                args.timeout,
+                device=args.device,
+                unit=args.unit,
+                on_frame=on_frame if args.raw else None,
+            )
+        ) as stream:
             async for reading in stream:
                 _emit("watch", result=_measurement(reading, args.unit))
     except asyncio.CancelledError:
@@ -122,20 +153,39 @@ def _spec() -> dict:
         "service_uuid": SERVICE_UUID,
         "notify_uuid": NOTIFY_UUID,
         "write_uuid": WRITE_UUID,
-        "stable_notification": "0x14 with status 0x01 or 0x11",
+        "stable_notification": "0x14 with status low nibble equal to 1",
+        "fallbacks": ["stored", "extended", "settled"],
         "weight_encoding": "u32 BE in 0.01 kg",
         "protocol_url": SPEC_URL,
     }
 
 
-async def _live(operation: str, args):
+async def _live(operation: str, args, frames):
     if operation == "doctor":
         return await doctor()
     if operation == "devices":
         devices = await discover(args.timeout, device=args.device)
         return [{"id": d.id, "name": d.name} for d in devices]
+    if operation == "capture":
+        return await record_capture(
+            args.output, args.timeout, device=args.device, unit=args.unit
+        )
     if operation == "measure":
-        return _measurement(await measure(args.timeout, device=args.device), args.unit)
+
+        def on_frame(frame):
+            if frame.direction == "rx":
+                frames.append(asdict(frame))
+
+        reading = await measure(
+            args.timeout,
+            device=args.device,
+            unit=args.unit,
+            on_frame=on_frame if frames is not None else None,
+        )
+        result = _measurement(reading, args.unit)
+        if frames is not None:
+            result["frames"] = frames
+        return result
     await _watch(args)
     return None
 
@@ -144,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     words = sys.argv[1:] if argv is None else argv
     first = next((word for word in words if word != "--json"), "")
     operation = "version" if first == "--version" else OPERATIONS.get(first, "cli")
+    frames = None
     try:
         args = _parser().parse_args(words)
         if args.version and args.command is not None:
@@ -160,7 +211,9 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 raise ScaleError("invalid_frame", "Input is not valid hex.") from None
         elif args.command:
-            result = asyncio.run(_live(operation, args))
+            if operation == "measure" and args.raw:
+                frames = []
+            result = asyncio.run(_live(operation, args, frames))
             if operation == "watch":
                 return 0
         else:
@@ -168,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         _emit(operation, result=result)
         return 0
     except ScaleError as error:
-        _emit(operation, error=error)
+        _emit(operation, error=error, frames=frames)
         return error.exit_code
     except KeyboardInterrupt:
         return 130
@@ -176,5 +229,5 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception:  # noqa: BLE001
         error = ScaleError("internal")
-        _emit(operation, error=error)
+        _emit(operation, error=error, frames=frames)
         return error.exit_code

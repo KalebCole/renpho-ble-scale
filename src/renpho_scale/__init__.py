@@ -1,7 +1,15 @@
-"""Read final weight locks from a Renpho R-A009 Mini."""
+"""Read weight from a Renpho R-A009 Mini."""
 
 from .api import discover, measure, watch
 from .errors import ScaleError
-from .model import Device, Measurement
+from .model import Device, FrameEvent, Measurement
 
-__all__ = ["Device", "Measurement", "ScaleError", "discover", "measure", "watch"]
+__all__ = [
+    "Device",
+    "FrameEvent",
+    "Measurement",
+    "ScaleError",
+    "discover",
+    "measure",
+    "watch",
+]

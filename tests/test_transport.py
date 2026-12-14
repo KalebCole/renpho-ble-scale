@@ -36,14 +36,14 @@ def test_advertisement_filter_and_privacy(name, services, selector, label):
 
 
 @pytest.mark.parametrize(
-    ("properties", "response"),
+    ("properties", "response", "unit", "start"),
     [
-        (["write-without-response", "write"], False),
-        (["write"], True),
+        (["write-without-response", "write"], False, "lb", "start_lb"),
+        (["write"], True, "kg", "start_kg"),
     ],
 )
 def test_bleak_transport_only_sends_start_and_resends(
-    monkeypatch, properties, response
+    monkeypatch, properties, response, unit, start
 ):
     from renpho_scale import transport as module
 
@@ -86,6 +86,7 @@ def test_bleak_transport_only_sends_start_and_resends(
                 self.listener(notify, bytearray(FRAMES["stored"]))
             else:
                 self.listener(notify, bytearray(FRAMES["locked_alt"]))
+                self.listener(notify, bytearray(b"after-lock"))
 
         async def disconnect(self):
             calls.append("disconnect")
@@ -97,10 +98,23 @@ def test_bleak_transport_only_sends_start_and_resends(
 
     monkeypatch.setattr(bleak, "BleakClient", Client)
     monkeypatch.setattr(module, "START_INTERVAL", 0.01)
-    reading = asyncio.run(measure(timeout=1, transport=Transport()))
-    expected = (FRAMES["start_kg"], response)
+    frames = []
+    reading = asyncio.run(
+        measure(timeout=1, unit=unit, transport=Transport(), on_frame=frames.append)
+    )
+    expected = (FRAMES[start], response)
     assert calls == ["connect", "subscribe", expected, expected, "disconnect"]
     assert reading.weight_kg == 35.94
+    assert [(event.direction, event.hex) for event in frames] == [
+        ("tx", FRAMES[start].hex()),
+        ("rx", FRAMES["stored"].hex()),
+        ("tx", FRAMES[start].hex()),
+        ("rx", FRAMES["locked_alt"].hex()),
+        ("rx", b"after-lock".hex()),
+    ]
+    assert [event.elapsed_ms for event in frames] == sorted(
+        event.elapsed_ms for event in frames
+    )
 
 
 def test_doctor_translates_backend_errors(monkeypatch):

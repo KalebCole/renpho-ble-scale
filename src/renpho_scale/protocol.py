@@ -1,11 +1,13 @@
 """Pure codec for the basic 55 AA protocol. No Bluetooth or platform dependencies."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 SERVICE_UUID = "00001a10-0000-1000-8000-00805f9b34fb"
 NOTIFY_UUID = "00002a10-0000-1000-8000-00805f9b34fb"
 WRITE_UUID = "00002a11-0000-1000-8000-00805f9b34fb"
 MAGIC = b"\x55\xaa"
+Unit = Literal["kg", "lb"]
 
 
 class FrameError(ValueError):
@@ -47,7 +49,12 @@ def decode_frame(data: bytes) -> Frame:
     return Frame(data[2], data[5:-1])
 
 
-START_FRAME = encode_frame(0x90, bytes([1, 0, 0, 0]))
+def start_frame(unit: Unit = "lb") -> bytes:
+    """Encode the fixed basic start handshake for the requested display unit."""
+    return encode_frame(0x90, bytes([{"kg": 1, "lb": 2}[unit], 0, 0, 0]))
+
+
+START_FRAME = start_frame("kg")
 
 
 def decode(data: bytes) -> dict:
@@ -91,7 +98,7 @@ def decode(data: bytes) -> dict:
         minimum(7)
         kind, used = "live", 7
         status = payload[0]
-        fields = {"status": status, "stable": status in (0x01, 0x11), **weight(1, 5)}
+        fields = {"status": status, "stable": (status & 0x0F) == 1, **weight(1, 5)}
     elif command == 0x15:
         minimum(10)
         kind, used = "stored", 10

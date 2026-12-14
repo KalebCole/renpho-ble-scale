@@ -1,6 +1,6 @@
 # renpho-scale
 
-Read a fresh weight lock from a **Renpho R-A009 Mini** over Bluetooth LE on
+Read weight from a **Renpho R-A009 Mini** over Bluetooth LE on
 macOS or Linux. The CLI emits JSON by default, the Python API is async, and
 `decode` works offline. See the [55 AA protocol spec](docs/PROTOCOL.md) for wire
 layouts, the handshake, and what still needs a hardware capture.
@@ -30,15 +30,16 @@ renpho-scale decode '55 AA 90 00 04 01 00 00 00 94' --json
 | `version` or `--version` | Installed package version. |
 | `doctor` | Checks whether the default Bluetooth adapter can start a scan. Reports the backend, adapter, Linux controller names if available, and a permissions hint. |
 | `devices` or `discover` | List matching advertisers, with opaque IDs. `--timeout` defaults to 10 seconds. An empty list means no match. |
-| `measure` | Return the first live final lock. `--timeout` defaults to 60 seconds for discovery and measurement. `--unit kg\|lb` defaults to kg. |
-| `watch` | Stream one JSON line per final lock. Optional `--timeout` in seconds ends the entire stream; otherwise runs until SIGTERM or Ctrl-C. Accepts the same `--unit`. |
+| `measure` | Return one reading. `--timeout` defaults to 60 seconds for discovery and measurement. Accepts `--unit kg\|lb` and `--raw`. |
+| `watch` | Stream readings as JSON lines. Optional `--timeout` in seconds ends the entire stream; otherwise runs until SIGTERM or Ctrl-C. Accepts `--unit kg\|lb` and `--raw`. |
+| `capture --output FILE` | Record one GATT session to a new JSONL file through disconnect or deadline, even after a reading. Defaults to a 60-second overall timeout. Accepts `--unit kg\|lb`. |
 | `decode HEX` | Decode a single checksummed frame. Hex may be contiguous or quoted with spaces. |
 | `spec` | Protocol summary, GATT UUIDs, and full spec link. |
 
-For `devices`, `measure` and `watch`, `--device` overrides
+For `devices`, `measure`, `watch` and `capture`, `--device` overrides
 `RENPHO_SCALE_DEVICE`. Use an opaque ID from `devices`, an exact advertised
 name (case insensitive), or a native ID supplied locally. With neither
-override, `measure` and `watch` connect to the first matching advertisement;
+override, session commands connect to the first matching advertisement;
 specify an opaque ID if multiple scales are nearby. Native IDs are not printed.
 The same physical scale can have different opaque IDs on different hosts.
 `watch` suppresses readings from the same device less than 0.20 kg apart
@@ -49,13 +50,21 @@ Every command accepts `--json`. A successful `measure` result, with synthetic
 values:
 
 ```json
-{"ok":true,"operation":"measure","result":{"device_id":"scale-example","weight":35.94,"unit":"kg","stable":true,"impedance_ohm":null,"measured_at":"2030-01-01T00:00:00+00:00"}}
+{"ok":true,"operation":"measure","result":{"device_id":"scale-example","weight":79.23,"unit":"lb","stable":true,"source":"live_lock","impedance_ohm":null,"measured_at":"2030-01-01T00:00:00+00:00"}}
 ```
 
-The timestamp is when the client received the lock, in UTC. Zero impedance
-on the wire becomes `null`. The package does not calculate body composition
-or save readings. Its only application write is the start command, which
-may switch the scale's display to kg. The CLI's `--unit` only changes output.
+The result's `source` tells you how the session completed: `live_lock` for
+a final `0x14`, `stored` for a recent `0x15`, `extended` for `0x18`, or
+`settled` if three equal settling readings were followed by shutdown,
+disconnect, or timeout without a final reading. The UTC timestamp is when
+the client observed the reported reading (not when a stored weight was
+originally taken). Zero or unavailable impedance is `null`.
+
+The session commands default to lb. `--unit` sets the start handshake's
+inferred display selector and the output unit for `measure` and `watch`.
+The scale still sends weight in hundredths of a kilogram. The package does
+not calculate body composition or automatically save readings. Its only
+application write is the start command.
 
 The error envelope is
 `{"ok":false,"operation":"measure","error":{"code":"timeout","message":"…","hint":"…"}}`.
@@ -69,11 +78,37 @@ On failure a stream can end with an error envelope.
 | 0 | | Success |
 | 2 | `invalid_request`, `invalid_frame` | Bad arguments or malformed frame |
 | 3 | `bluetooth_unavailable` | Cannot start Bluetooth discovery |
-| 4 | `device_not_found` | Measurement deadline expired before a match advertised |
-| 5 | `timeout` | Found a scale, but no final lock arrived in time |
-| 6 | `session_failed`, `unsupported_gatt` | Connection, subscription or write failed; link closed before a lock; or expected GATT characteristics were missing |
+| 4 | `device_not_found` | Discovery deadline expired before a match advertised |
+| 5 | `timeout` | Found a scale, but no usable reading arrived in time |
+| 6 | `session_failed`, `unsupported_gatt` | Connection, subscription or write failed; link closed before a usable reading; or expected GATT characteristics were missing |
+| 7 | `output_failed` | Capture file could not be created or written |
 | 9 | `internal` | Unexpected CLI error |
 | 130 | | Interrupted outside `watch` |
+
+### Raw frames and session capture
+
+```sh
+renpho-scale measure --raw --unit lb --json
+renpho-scale watch --raw --timeout 120 --json
+renpho-scale capture --output ~/renpho-session.jsonl --timeout 60 --unit lb --json
+```
+
+With `measure --raw`, received notifications appear in `result.frames` on
+success or at top-level `frames` on failure. With `watch --raw`, each
+notification is a separate successful envelope with `result.event: "frame"`.
+These frame events are emitted even for failed sessions and deduplicated
+readings. A frame includes `session` (the connection attempt number, starting
+at 1), `direction` (`rx`), `elapsed_ms` from the start of that connection
+attempt, and `hex`. Malformed or unknown notifications are included.
+
+The capture file starts with a format header, follows with the same frame
+events (including `tx` start write attempts), and ends with a summary.
+The CLI prints counts and the reading source, without printing the frame data
+to the terminal. The file is created with user-only permissions and existing
+files are never overwritten. Capture omits the device selector, BLE address,
+peripheral UUID, opaque ID, and advertisement data. Raw payloads can still
+contain weight and impedance. Keep captures outside the repo and share them
+only through a private channel.
 
 ### Python API
 
@@ -96,7 +131,8 @@ async def main():
 asyncio.run(main())
 ```
 
-The API exposes `Device`, `Measurement` and `ScaleError`. For offline use,
+The API exposes `Device`, `Measurement`, `FrameEvent` and `ScaleError`.
+`measure()` and `watch()` accept a `unit` and an optional `on_frame` callback. For offline use,
 `renpho_scale.protocol` exposes `checksum`, `encode_frame`, `decode_frame`
 and `decode` without loading Bleak. The [fixtures](tests/fixtures/frames.json)
 contain synthetic weights and recomputed checksums.
@@ -120,7 +156,7 @@ contain synthetic weights and recomputed checksums.
 The existing `renpho_ble_listener.py` and `renpho_daemon.sh` remain available
 with their original commands, config and data behavior, including the legacy
 QN path. Existing launchd jobs can keep using them. The new CLI is a separate
-path for live lock readings; it does not use or modify the legacy config,
+path for weight readings; it does not use or modify the legacy config,
 logs, or saved data. New device selection uses `RENPHO_SCALE_DEVICE`.
 
 ```sh

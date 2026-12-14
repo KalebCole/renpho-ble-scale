@@ -4,16 +4,18 @@ import asyncio
 import math
 import os
 from collections import deque
-from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 
 from .errors import ScaleError
-from .model import Device, Measurement
-from .protocol import FrameError, decode
+from .model import Device, FrameEvent, Measurement
+from .protocol import Unit
+from .session import ReadingState
 from .transport import SCAN_REFRESH, BleakTransport, Target, Transport
 
 DEDUP_SECONDS = 300
 READ_TIMEOUT = 45
+FrameObserver = Callable[[FrameEvent], None]
 
 
 def _validate_timeout(timeout: float | None) -> None:
@@ -48,54 +50,117 @@ async def discover(
         ) from None
 
 
-async def _next_lock(transport: Transport, target: Target) -> Measurement | None:
-    async with transport.notifications(target) as notifications:
-        async with asyncio.timeout(READ_TIMEOUT):
-            async for data in notifications:
-                try:
-                    frame = decode(data)
-                except FrameError:
-                    continue
-                if (
-                    frame["kind"] == "live"
-                    and frame["stable"]
-                    and 0 < frame["weight_kg"] <= 300
-                ):
-                    return Measurement(
-                        target.device,
-                        frame["weight_kg"],
-                        frame["impedance_ohm"],
-                        datetime.now(UTC),
-                    )
-    return None
+def _validate_unit(unit: Unit) -> None:
+    if unit not in ("kg", "lb"):
+        raise ScaleError("invalid_request", "Unit must be kg or lb.")
+
+
+async def _find_target(
+    active: Transport, selector: str | None, deadline: float | None
+) -> Target:
+    try:
+        async with asyncio.timeout_at(deadline):
+            while True:
+                targets = await active.scan(SCAN_REFRESH, selector=selector, first=True)
+                if targets:
+                    return targets[0]
+                await asyncio.sleep(0)
+    except TimeoutError:
+        raise ScaleError("device_not_found") from None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionResult:
+    reading: Measurement | None
+    reason: str
+
+
+async def _run_session(
+    active: Transport,
+    target: Target,
+    deadline: float | None,
+    unit: Unit,
+    on_frame: FrameObserver | None,
+    *,
+    index: int = 1,
+    keep_open: bool = False,
+) -> SessionResult:
+    state = ReadingState(target.device)
+    reading = None
+    reason = "disconnect"
+    loop = asyncio.get_running_loop()
+    origin = loop.time()
+
+    def trace(direction, data):
+        on_frame(
+            FrameEvent(
+                index, direction, round((loop.time() - origin) * 1000, 3), data.hex()
+            )
+        )
+
+    try:
+        async with asyncio.timeout_at(deadline):
+            async with active.notifications(
+                target, unit=unit, trace=trace if on_frame is not None else None
+            ) as packets:
+                async with asyncio.timeout(None if keep_open else READ_TIMEOUT):
+                    async for data in packets:
+                        if reading is None:
+                            reading = state.feed(data)
+                            if reading is not None and not keep_open:
+                                return SessionResult(reading, "reading")
+    except TimeoutError:
+        reason = "timeout"
+    except ScaleError as error:
+        if (
+            keep_open
+            or error.code != "session_failed"
+            or not (reading or state.settled)
+        ):
+            raise
+        reason = "session_failed"
+    return SessionResult(reading or state.settled, reason)
 
 
 async def measure(
     timeout: float = 60,
     *,
     device: str | None = None,
+    unit: Unit = "lb",
     transport: Transport | None = None,
+    on_frame: FrameObserver | None = None,
 ) -> Measurement:
-    """Wait for a live final lock. Timeout covers both discovery and the session."""
+    """Wait for a complete reading within the discovery and session deadline."""
     _validate_timeout(timeout)
+    _validate_unit(unit)
     active = transport or BleakTransport()
-    target = None
-    try:
-        async with asyncio.timeout(timeout):
-            while target is None:
-                targets = await active.scan(
-                    min(timeout, SCAN_REFRESH), selector=_selector(device), first=True
-                )
-                if targets:
-                    target = targets[0]
-            reading = await _next_lock(active, target)
-            if reading is not None:
-                return reading
-            raise ScaleError(
-                "session_failed", "The scale disconnected before a final weight lock."
-            )
-    except TimeoutError:
-        raise ScaleError("device_not_found" if target is None else "timeout") from None
+    deadline = asyncio.get_running_loop().time() + timeout
+    target = await _find_target(active, _selector(device), deadline)
+    result = await _run_session(active, target, deadline, unit, on_frame)
+    if result.reading is not None:
+        return result.reading
+    if result.reason == "timeout":
+        raise ScaleError("timeout")
+    raise ScaleError(
+        "session_failed", "The scale disconnected before a usable reading."
+    )
+
+
+async def capture_session(
+    timeout: float = 60,
+    *,
+    device: str | None = None,
+    unit: Unit = "lb",
+    transport: Transport | None = None,
+    on_frame: FrameObserver,
+) -> SessionResult:
+    """Trace one connection until disconnect or deadline, even after a reading."""
+    _validate_timeout(timeout)
+    _validate_unit(unit)
+    active = transport or BleakTransport()
+    deadline = asyncio.get_running_loop().time() + timeout
+    target = await _find_target(active, _selector(device), deadline)
+    return await _run_session(active, target, deadline, unit, on_frame, keep_open=True)
 
 
 class _Recent:
@@ -119,32 +184,37 @@ async def watch(
     timeout: float | None = None,
     *,
     device: str | None = None,
+    unit: Unit = "lb",
     transport: Transport | None = None,
+    on_frame: FrameObserver | None = None,
 ) -> AsyncIterator[Measurement]:
-    """Continuously scan and yield final locks, omitting repeats within five minutes."""
+    """Continuously scan and yield usable readings, omitting repeats within five minutes."""
     _validate_timeout(timeout)
+    _validate_unit(unit)
     active = transport or BleakTransport()
     loop = asyncio.get_running_loop()
     deadline = None if timeout is None else loop.time() + timeout
     selector = _selector(device)
     recent = _Recent()
+    index = 0
     while deadline is None or loop.time() < deadline:
-        reading = None
         try:
-            # Leave the timeout context before yielding to the caller.
-            async with asyncio.timeout_at(deadline):
-                targets = await active.scan(SCAN_REFRESH, selector=selector, first=True)
-                if targets:
-                    try:
-                        reading = await _next_lock(active, targets[0])
-                    except TimeoutError:
-                        pass
-                    except ScaleError as error:
-                        if error.code != "session_failed":
-                            raise
-        except TimeoutError:
-            return
-        if reading and recent.accept(loop.time(), reading):
-            yield reading
+            target = await _find_target(active, selector, deadline)
+        except ScaleError as error:
+            if error.code == "device_not_found":
+                return
+            raise
+        index += 1
+        try:
+            result = await _run_session(
+                active, target, deadline, unit, on_frame, index=index
+            )
+        except ScaleError as error:
+            if error.code != "session_failed":
+                raise
+            await asyncio.sleep(0)
+            continue
+        if result.reading and recent.accept(loop.time(), result.reading):
+            yield result.reading
         else:
             await asyncio.sleep(0)

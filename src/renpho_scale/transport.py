@@ -1,22 +1,23 @@
-"""Bleak transport. The only application bytes it can write are START_FRAME."""
+"""Bleak transport. Only the basic start handshake can be written."""
 
 import asyncio
 import hashlib
 import platform
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Literal, Protocol
 
 from .errors import ScaleError
 from .model import Device
-from .protocol import NOTIFY_UUID, SERVICE_UUID, START_FRAME, WRITE_UUID
+from .protocol import NOTIFY_UUID, SERVICE_UUID, WRITE_UUID, Unit, start_frame
 
 CONNECT_TIMEOUT = 20.0
 GATT_TIMEOUT = 15.0
 SCAN_REFRESH = 60.0
 START_INTERVAL = 5.0
+WireObserver = Callable[[Literal["rx", "tx"], bytes], None]
 MAC_HINT = "Allow Bluetooth for your terminal in System Settings > Privacy & Security."
 LINUX_HINT = (
     "Start BlueZ, power on the controller and check Bluetooth group or D-Bus policy."
@@ -35,7 +36,7 @@ class Transport(Protocol):
     ) -> list[Target]: ...
 
     def notifications(
-        self, target: Target
+        self, target: Target, *, unit: Unit, trace: WireObserver | None = None
     ) -> AbstractAsyncContextManager[AsyncIterator[bytes]]: ...
 
 
@@ -151,12 +152,26 @@ class BleakTransport:
 
     @asynccontextmanager
     async def notifications(
-        self, target: Target
+        self, target: Target, *, unit: Unit, trace: WireObserver | None = None
     ) -> AsyncIterator[AsyncIterator[bytes]]:
         queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        start = start_frame(unit)
+        trace_error: Exception | None = None
+
+        def publish(direction, data):
+            nonlocal trace_error
+            if trace is not None and trace_error is None:
+                try:
+                    trace(direction, data)
+                except Exception as error:  # noqa: BLE001
+                    # Deliver observer errors to the session, not the event loop logger.
+                    trace_error = error
+                    queue.put_nowait(None)
 
         def receive(_characteristic, data):
-            queue.put_nowait(bytes(data))
+            packet = bytes(data)
+            publish("rx", packet)
+            queue.put_nowait(packet)
 
         def disconnected(_client):
             queue.put_nowait(None)
@@ -169,6 +184,12 @@ class BleakTransport:
             services=[SERVICE_UUID],
             timeout=CONNECT_TIMEOUT,
         )
+
+        async def send_start():
+            publish("tx", start)
+            if trace_error is None:
+                await client.write_gatt_char(write, start, response=response)
+
         try:
             try:
                 async with asyncio.timeout(CONNECT_TIMEOUT):
@@ -185,7 +206,7 @@ class BleakTransport:
                     if response and "write" not in write.properties:
                         raise ScaleError("unsupported_gatt")
                     await client.start_notify(notify, receive)
-                    await client.write_gatt_char(write, START_FRAME, response=response)
+                    await send_start()
             except ScaleError:
                 raise
             except Exception:  # noqa: BLE001
@@ -201,11 +222,10 @@ class BleakTransport:
                     elif loop.time() >= next_start:
                         try:
                             async with asyncio.timeout(GATT_TIMEOUT):
-                                await client.write_gatt_char(
-                                    write, START_FRAME, response=response
-                                )
+                                await send_start()
                         except Exception:  # noqa: BLE001
-                            raise ScaleError("session_failed") from None
+                            if client.is_connected:
+                                raise ScaleError("session_failed") from None
                         next_start = loop.time() + START_INTERVAL
                         continue
                     else:
@@ -215,6 +235,8 @@ class BleakTransport:
                             )
                         except TimeoutError:
                             continue
+                    if trace_error is not None:
+                        raise trace_error
                     if item is None:
                         break
                     yield item
@@ -228,3 +250,5 @@ class BleakTransport:
                         await client.disconnect()
                 except Exception:  # noqa: BLE001
                     raise ScaleError("session_failed") from None
+        if trace_error is not None:
+            raise trace_error

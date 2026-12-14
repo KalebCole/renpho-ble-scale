@@ -130,7 +130,7 @@
     }
   },
   {
-    "name": "unknown_phase",
+    "name": "locked_other_flags",
     "hex": "55aa1400072100000e0a000053",
     "decoded": {
       "command": 20,
@@ -139,7 +139,7 @@
       "unparsed_hex": "",
       "kind": "live",
       "status": 33,
-      "stable": false,
+      "stable": true,
       "weight_kg": 35.94,
       "impedance_ohm": null
     }
@@ -208,6 +208,35 @@
       "checksum": 10,
       "unparsed_hex": "dead",
       "kind": "unknown"
+    }
+  },
+  {
+    "name": "stored_recent",
+    "hex": "55 aa 15 00 0a 00 00 0d 10 01 f7 00 00 03 84 ba",
+    "decoded": {
+      "command": 21,
+      "payload_length": 10,
+      "checksum": 186,
+      "unparsed_hex": "",
+      "kind": "stored",
+      "weight_kg": 33.44,
+      "impedance_ohm": 503,
+      "seconds_ago": 900
+    }
+  },
+  {
+    "name": "settling_under_min",
+    "hex": "55aa14000700000003e7000004",
+    "decoded": {
+      "command": 20,
+      "payload_length": 7,
+      "checksum": 4,
+      "unparsed_hex": "",
+      "kind": "live",
+      "status": 0,
+      "stable": false,
+      "weight_kg": 9.99,
+      "impedance_ohm": null
     }
   }
 ]

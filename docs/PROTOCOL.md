@@ -71,10 +71,12 @@ These offsets include the five-byte header.
 | `0x90` | 8 | 1 | `00`, purpose unknown. | Literal. | Inferred |
 | `0x95`, 1, offline ACK | 5 | 1 | `01` acknowledges a stored record. Frame: `55 AA 95 00 01 01 96`. May consume the device's history entry or suppress its retransmission. | Literal. | Inferred |
 
-The package sends only the fixed `0x90` start frame above, including on
-resends. The selector in that frame may set the scale display to kg.
-`--unit lb` converts the result on the host. The package never acknowledges
-offline records or sends profile, history or configuration commands.
+The package sends only `0x90`, including on resends. `--unit lb` (the default)
+uses the production adapter's frame `55 AA 90 00 04 02 00 00 00 95`.
+`--unit kg` uses `55 AA 90 00 04 01 00 00 00 94`. The effect on the physical
+display and the claim that wire weight stays in kg under both selectors are
+inferred. The package never acknowledges offline records or sends profile,
+history or configuration commands.
 
 ## Scale notifications
 
@@ -90,7 +92,7 @@ payloads as hex and does not infer a measurement from them.
 | `0x11`, if present | 7 | 1 | Unknown status byte. The original listener labels this precision without corroboration. | Byte, unscaled. | Inferred; meaning unknown. |
 | `0x11`, if present | 8 | 1 | Count of stored records. | Byte, records. | Inferred |
 | `0x11`, if present | 9 | 1 | Unknown flag. There is no evidence it is a battery percentage. | Byte, unscaled. | Inferred; meaning unknown. |
-| `0x14`, at least 7, weight | 5 | 1 | `00` or `10` settling, `01` or `11` final lock. The production adapter checks the low nibble; the package accepts only the two enumerated final values. | Byte; meaning of the high nibble and other codes unknown. | Inferred |
+| `0x14`, at least 7, weight | 5 | 1 | `00` or `10` settling, `01` or `11` final lock. The client follows the production adapter: a low nibble of `1` signals final; other positive weight frames can contribute to settling. | Byte; meaning of the high nibble and other codes unknown. | Inferred |
 | `0x14` | 6 | 4 | Weight. | BE uint32, divide by 100 for kg. | Inferred |
 | `0x14` | 10 | 2 | Impedance reading, if available. | BE uint16, likely ohms; zero is reported as absent. | Layout inferred; nonzero resistance exists in processed measurements. |
 | `0x15`, at least 10, stored | 5 | 4 | Historical weight. | BE uint32, divide by 100 for kg. | Inferred |
@@ -122,17 +124,17 @@ sequenceDiagram
     opt Status and stored data
         S-->>H: 0x10 callback, 0x11 status, or 0x15 stored record
     end
-    loop Waiting for final lock
+    loop Waiting for a usable reading
         S-->>H: 0x14 settling readings
         H->>S: Resend 0x90 about every 5 s if still waiting
     end
-    alt 0x14 final lock
-        S-->>H: 0x14 status 0x01 or 0x11
-        H->>S: Disconnect and return the reading
-    else No lock before stop, link loss, or timeout
-        H->>H: Do not promote settling or stored readings
-        H->>H: Watch resumes discovery
+    alt Final 0x14, recent 0x15, or extended 0x18
+        H->>H: Return the first usable reading
+    else Power off, link loss, or timeout
+        H->>H: Return last settled weight if there was a run of three
     end
+    H->>S: Close connection
+    H->>H: Watch resumes discovery
 ```
 
 The production wrapper reports roughly **15 to 30 seconds awake**, with
@@ -146,18 +148,32 @@ to wait for a reading after that, subject to the overall caller deadline.
 A disconnect can take up to 5 additional seconds to clean up. An unsolicited
 status or callback is not required for completion.
 
-- Accept a live weight only when its checksum and declared length validate,
-  its final code is explicitly known, and its weight is greater than zero and
-  at most 300 kg. This upper bound is a client sanity check.
-- Report the first final lock even if impedance is absent. If the device sends
-  a later impedance result, this version may have disconnected before it arrives.
-- The production adapter can use a recent stored record, an extended final,
-  or repeated equal settling frames upon shutdown. The standalone client
-  requires a live final lock, so it can return no reading for a session that
-  production accepts.
-- A capture of a full R-A009 session is still needed to verify the exact wire
-  layout and checksums, notification order and options, extended offsets, and
-  what changes when the display unit differs.
+For valid `55 AA` frames, completion follows the production adapter's rules.
+All accepted readings weigh at least 10 kg; this is a client threshold.
+The JSON `source` indicates which rule completed the session:
+
+| Source | Condition |
+| --- | --- |
+| `live_lock` | `0x14` with a final phase (low nibble of status is 1). Impedance can be absent. |
+| `stored` | `0x15` with an age at most 900 seconds, inclusive. Production treats a recent record as a possible weigh-in that happened before it connected. |
+| `extended` | `0x18` with a usable weight at the offsets above. |
+| `settled` | Same weight in three consecutive settling readings. Keep the last confirmed weight and return it only on a `0x11` power-off, disconnect, or deadline if no complete reading arrived. Report no impedance for this estimate. |
+
+The first usable live, stored, or extended reading wins. A positive settling
+weight below 10 kg resets the current run. A different weight starts a new
+run without erasing a previously confirmed candidate. Zero-weight and invalid
+frames are ignored. The client validates exact framing and checksum before
+using a notification; it does not use the production adapter's permissive
+legacy offsets for frames that lack the preamble.
+
+`renpho-scale capture --output FILE --unit lb` records start write attempts
+and every notification through link loss or deadline, even after the API
+would have returned a reading. This preserves late impedance or shutdown
+frames and original checksums, and allows comparing the exact start bytes
+with the unit shown on the display. The capture has elapsed timestamps and
+omits device identifiers and advertisements. Payloads may still contain
+personal readings, so share captures privately. No live trace has yet been
+used to verify the notification offsets or display unit interpretation.
 
 ## Source trail
 

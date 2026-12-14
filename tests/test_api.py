@@ -7,7 +7,8 @@ import pytest
 from conftest import FRAMES
 
 from renpho_scale import Device, Measurement, ScaleError, discover, measure, watch
-from renpho_scale.api import _Recent
+from renpho_scale.api import _Recent, capture_session
+from renpho_scale.protocol import start_frame
 from renpho_scale.transport import Target
 
 SCALE = Target(Device("scale-one", "R-A009"), object())
@@ -31,15 +32,21 @@ class FakeTransport:
         return matches[:1] if first else matches
 
     @asynccontextmanager
-    async def notifications(self, target):
+    async def notifications(self, target, *, unit, trace=None):
         packets = self.sessions.popleft()
 
         async def frames():
+            if trace:
+                trace("tx", start_frame(unit))
             if packets is None:
                 await asyncio.Event().wait()
             if isinstance(packets, Exception):
                 raise packets
             for packet in packets:
+                if packet is None:
+                    await asyncio.Event().wait()
+                if trace:
+                    trace("rx", packet)
                 yield packet
 
         try:
@@ -72,10 +79,8 @@ def test_measure_skips_non_final_packets_and_cleans_up():
         [
             b"bad",
             FRAMES["stored"],
-            FRAMES["extended"],
             FRAMES["settling"],
             FRAMES["zero_lock"],
-            FRAMES["unknown_phase"],
             FRAMES["locked"],
         ]
     )
@@ -85,6 +90,7 @@ def test_measure_skips_non_final_packets_and_cleans_up():
         79.23,
         487,
     )
+    assert reading.source == "live_lock"
     assert reading.measured_at.tzinfo is UTC
     assert transport.closed == 1
 
@@ -158,3 +164,88 @@ def test_dedupe_uses_per_device_weight_tolerance_and_expiry():
     assert recent.accept(12, reading(35.94, SCALE_TWO.device))
     assert not recent.accept(299, reading(35.94))
     assert recent.accept(300, reading(35.94))
+
+
+@pytest.mark.parametrize(
+    ("names", "source", "expected_weight", "expected_impedance"),
+    [
+        (["locked_other_flags"], "live_lock", 35.94, None),
+        (["stored", "stored_recent"], "stored", 33.44, 503),
+        (["extended"], "extended", 35.94, 487),
+        (["settling"] * 3 + ["status_short"], "settled", 35.81, None),
+        (["settling"] * 3 + ["settling_alt"], "settled", 35.81, None),
+        (["settling"] * 3 + [None], "settled", 35.81, None),
+        (["settling"] * 3 + ["locked"], "live_lock", 35.94, 487),
+    ],
+)
+@pytest.mark.parametrize("operation", ["measure", "watch"])
+def test_production_session_paths(
+    names, source, expected_weight, expected_impedance, operation
+):
+    transport = FakeTransport([FRAMES[name] if name else None for name in names])
+
+    async def get_reading():
+        if operation == "watch":
+            async with aclosing(watch(0.03, transport=transport)) as stream:
+                return await anext(stream)
+        return await measure(0.03, transport=transport)
+
+    result = asyncio.run(get_reading())
+    assert (result.source, result.weight_kg, result.impedance_ohm) == (
+        source,
+        expected_weight,
+        expected_impedance,
+    )
+    assert transport.closed == 1
+
+
+def test_settling_requires_three_consecutive_equal_values():
+    transport = FakeTransport(
+        [
+            FRAMES[name]
+            for name in [
+                "settling",
+                "settling",
+                "settling_under_min",
+                "settling",
+                "settling",
+                "status_short",
+            ]
+        ]
+    )
+    with pytest.raises(ScaleError) as error:
+        asyncio.run(measure(transport=transport))
+    assert error.value.code == "session_failed"
+
+
+def test_capture_session_traces_frames_after_completion_and_invalid_packets():
+    transport = FakeTransport([FRAMES["locked"], b"broken", FRAMES["status_short"]])
+    frames = []
+    result = asyncio.run(
+        capture_session(1, transport=transport, on_frame=frames.append)
+    )
+    assert result.reading.source == "live_lock"
+    assert result.reason == "disconnect"
+    assert [(event.direction, event.hex) for event in frames] == [
+        ("tx", FRAMES["start_lb"].hex()),
+        ("rx", FRAMES["locked"].hex()),
+        ("rx", b"broken".hex()),
+        ("rx", FRAMES["status_short"].hex()),
+    ]
+
+
+def test_watch_traces_sessions_without_a_reading_and_deduped_sessions():
+    frames = []
+    transport = FakeTransport([b"noise"], [FRAMES["locked"]], [FRAMES["locked_alt"]])
+
+    async def collect():
+        return [
+            r async for r in watch(0.03, transport=transport, on_frame=frames.append)
+        ]
+
+    assert len(asyncio.run(collect())) == 1
+    assert [(f.session, f.hex) for f in frames if f.direction == "rx"] == [
+        (1, b"noise".hex()),
+        (2, FRAMES["locked"].hex()),
+        (3, FRAMES["locked_alt"].hex()),
+    ]
