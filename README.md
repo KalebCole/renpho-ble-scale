@@ -283,8 +283,58 @@ by device, weight in hundredths of a kilogram, and rounded UTC minute.
 History and import skip nearby readings across all sources when weight is
 within 0.05 kg and impedance matches or is absent. The time tolerance is
 configurable and defaults to ten minutes. History timestamps are estimates.
-The daemon commands report counts only. Stop `daemon run` with Ctrl+C or
-SIGTERM. There is no sync in this preview.
+The daemon commands report counts and status without printing readings.
+Stop `daemon run` with Ctrl+C or SIGTERM.
+
+## Sync sinks
+
+Sync is optional. Add a `[[sinks]]` table to enable a destination. Each sink
+has a unique `name`, a registered `type`, an optional `enabled` flag, and
+`backfill_days` (30 by default, including today; 0 skips seeding existing days).
+Use a new name for a new destination so it catches up independently.
+
+```sh
+renpho-scale daemon sinks --config config-daemon-example.toml
+renpho-scale daemon sync --config config-daemon-example.toml --once
+renpho-scale daemon retry --config config-daemon-example.toml --sink example --day 2030-01-02
+```
+
+`daemon sinks` reports health and outbox counts. `daemon sync` drains due
+rows once. `daemon run` also delivers in the background, including during
+Bluetooth quiet hours. Failed rows can be requeued with `daemon retry`;
+omit `--day` to requeue all failed rows for that sink.
+
+The outbox tracks the earliest reading of each local day separately for
+each sink. An earlier reading that changes the counted weight queues a
+correction. Retryable failures back off, and permanent failures remain visible
+until the value changes or you retry them. Delivery can repeat if a worker
+stops after the destination accepts a push but before that success is saved
+locally.
+
+To implement a sink, provide a `name` and
+`async def push(self, reading: DayReading) -> SyncResult`. Return `SyncOk`,
+`SyncRetryable`, or `SyncPermanent`; an async `health()` method is optional.
+Register the type with `register_sink_type("example", "example_module:ExampleSink")`
+before loading the daemon config. The class constructor receives `name`,
+`config_dir`, and the type-specific options as keyword arguments. The
+`memory` sink is available for a dry run with its own outbox name.
+
+For SparkyFitness, set `type = "sparkyfitness"` and supply an HTTP(S)
+`base_url`. Choose exactly one credential source: `api_key_file` (a private
+file, relative to the config file if the path is relative), `api_key_env`
+(an environment variable name), or `keychain_service` (macOS, optionally
+with `keychain_account`). The default timeout is 15 seconds and the default
+`source` label is `renpho-scale`.
+
+The sink posts one item per request to `/api/measurements/health-data`
+using bearer authentication:
+
+```json
+[{"type":"weight","value":63.12,"unit":"kg","date":"2030-01-02","timestamp":"2030-01-03T01:02:00+00:00","source":"renpho-scale"}]
+```
+
+`date` is the configured local day and `timestamp` is in UTC. Impedance
+stays in SQLite. Health checks read `/api/health`.
 
 ## Safety and privacy
 
