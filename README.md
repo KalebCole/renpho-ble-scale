@@ -1,177 +1,284 @@
-# renpho-ble-scale
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
+    <img alt="renpho-scale v0.1.0 for macOS and Linux, written in Python: a JSON-first command line and Python API for the Renpho R-A009 Mini scale. Two reading cards, a live 63.12 kg result and a dashed stored 62.88 kg result, sit beside a terminal showing a measure command and its JSON result." src="docs/assets/hero-light.svg" width="100%">
+  </picture>
+</p>
 
-Phone-free weight tracking for Renpho smart scales on macOS.
+`renpho-scale` reads weight from a Renpho R-A009 Mini over Bluetooth LE on macOS or Linux. One Python and bleak core backs both a JSON-first command line and an async Python API, so a script or an agent can read the scale on demand and pull in readings it stored while nobody was connected.
 
-## The Problem
+Every command prints one JSON envelope per result, failures carry a stable error code and a hint, and `decode` works offline with no Bluetooth at all.
 
-My Renpho smart scale that i got on amazon for $25 requires a phone app to track my weight. Step on the scale, wait for Bluetooth to sync, watch an ad, dismiss a notification, scroll past upsells — just to log a number. If you forget your phone, the measurement is lost. If the app updates and breaks, tough luck.
+[Quick start](#quick-start) · [For agents](#for-agents) · [Commands](#commands) · [Output examples](#output-examples) · [Python API](#python-api) · [Platforms](#platforms) · [Architecture](#architecture) · [Protocol](#protocol) · [Privacy](#safety-and-privacy) · [Limits](#status-and-limits)
 
-i want to remove the dependency of my phone in the morning
+## Quick start
 
-## The Solution
+Requires Python 3.11 or later. Install from this repository:
 
-A Mac mini sitting 10 feet from the scale, running a BLE listener as a background daemon. The listener passively scans for the scale's Bluetooth advertisement, connects when it detects a weigh-in, captures the weight data directly from the BLE packets, and saves it to a local JSON file.
-
-No phone. No app. No cloud. Just a scale, a computer, and 958 lines of Python.
-
-```
-┌──────────────┐     BLE      ┌──────────────┐     JSON     ┌──────────────┐
-│  Renpho      │ ──────────►  │  Mac mini     │ ──────────►  │  Local data  │
-│  R-A009      │   55 AA      │  BLE listener │              │  weight/     │
-│  Scale       │   protocol   │  (launchd)    │              │  YYYY-MM-DD  │
-└──────────────┘              └──────────────┘              └──────────────┘
-```
-
-### How It Works
-
-1. **launchd** starts the daemon at 4:55 AM daily
-2. The listener enters **watch mode** — passively scanning BLE from 5:00–10:00 AM
-3. When the Renpho scale broadcasts (you stepped on it), the listener:
-   - Connects via BLE
-   - Sends a START MEASUREMENT command (`0x90`)
-   - Receives live weight packets (`0x14`) as you stabilize
-   - Captures the FINAL measurement when the scale locks
-   - Saves to `data/weight/YYYY-MM-DD.json`
-4. Resumes scanning in case you weigh again
-5. Exits cleanly at 10:00 AM
-
-### Features
-
-- **Event-driven** — no polling, uses BLE advertisement detection callbacks
-- **Persistent daemon** — runs the full morning window, catches whenever you step on
-- **Duplicate detection** — won't double-log if you step on twice in 5 minutes
-- **Graceful shutdown** — SIGTERM exits in <1 second (clean launchd lifecycle)
-- **Rotating logs** — 2 MB × 3 backups, won't fill your disk
-- **Health check file** — `.alive` file touched each scan loop for monitoring
-- **Protocol support** — handles the `55 AA` framed protocol (ES-26BB/ESCS20M) used by newer Renpho scales
-
-## Supported Scales
-
-Tested with:
-- **Renpho R-A009 Mini Smart Body Fat Scale** (service UUID `00001a10`, `55 AA` protocol)
-
-Should work with other Renpho scales using the ES-26BB/ESCS20M chipset. Scales using the older QN-Scale protocol (`0xFFE0` service) use a different packet format — PRs welcome.
-
-## Requirements
-
-- **macOS** (uses CoreBluetooth via [bleak](https://github.com/hbldh/bleak))
-- **Python 3.11+**
-- **bleak** (`pip install bleak`)
-- Bluetooth enabled on your Mac
-- Mac within BLE range of the scale (~30 feet)
-
-## Quick Start
-
-### 1. Find your scale
-
-```bash
-python3 renpho_ble_listener.py discover
+```sh
+pipx install git+https://github.com/KalebCole/renpho-ble-scale.git
+# or
+uv tool install git+https://github.com/KalebCole/renpho-ble-scale.git
 ```
 
-Step on the scale, look for your device name/UUID in the output.
+Check that Bluetooth can scan, then take a reading. Start the command first, then step on the scale: it advertises for only a short window. Stand still until the display locks.
 
-### 2. Test a single capture
-
-```bash
-python3 renpho_ble_listener.py listen --mac <YOUR_SCALE_UUID> --timeout 120
+```sh
+renpho-scale doctor
+renpho-scale measure --unit kg
 ```
 
-Step on the scale within 120 seconds. You should see live weight readings followed by a FINAL measurement.
+Session commands default to `lb`. Pass `--unit kg` to get kilograms. JSON is the default output, and `--json` is accepted everywhere for clarity.
 
-### 3. Run as a persistent daemon
+## For agents
 
-```bash
-# Watch mode — runs from 5 AM to 10 AM, captures whenever you step on
-python3 renpho_ble_listener.py watch --mac <YOUR_SCALE_UUID>
-```
+- **One envelope.** Success is `{"ok":true,"operation":"…","result":…}`. Failure is `{"ok":false,"operation":"…","error":{"code","message","hint"}}`. Each is a single compact line on stdout.
+- **Stable exit codes.** One code per failure class, listed [below](#exit-codes). `watch` and `devices --watch` stream one envelope per line and exit 0 on a normal stop.
+- **Read on demand.** `measure` waits for one reading and returns it. The `source` field says how it completed: `live_lock`, `stored`, `extended` or `settled`.
+- **Backfill missed mornings.** Start `history`, then step on to wake the scale. It sends the records it kept, oldest first, each with an estimated `measured_at`. The command never acknowledges or deletes records, so the scale keeps them.
+- **Signal first.** `devices` reports RSSI, an estimated distance and a proximity bucket without connecting, so an agent can tell whether the scale is in range before it waits on a reading.
+- **Offline checks.** `decode` and `spec` never touch Bluetooth.
 
-### 4. Set up launchd (auto-start daily)
+### Exit codes
 
-```bash
-# Edit the example plist with your paths and scale UUID
-cp launchd-example.plist ~/Library/LaunchAgents/com.renpho-ble-scale.plist
-# Edit paths in the plist to match your setup
+| Exit | Error code | Meaning |
+| --- | --- | --- |
+| 0 | | Success |
+| 2 | `invalid_request`, `invalid_frame` | Bad arguments or a malformed frame |
+| 3 | `bluetooth_unavailable` | Cannot start Bluetooth discovery |
+| 4 | `device_not_found` | No matching scale advertised before the deadline |
+| 5 | `timeout` | Found a scale, but no usable reading arrived in time |
+| 6 | `session_failed`, `unsupported_gatt` | The connection, subscription or write failed, the link closed before a usable reading, or the expected GATT characteristics were missing |
+| 7 | `output_failed` | The capture file could not be created or written |
+| 9 | `internal` | Unexpected CLI error |
+| 130 | | Interrupted outside a watch command |
 
-# Load it
-launchctl load ~/Library/LaunchAgents/com.renpho-ble-scale.plist
-```
+## Commands
 
-The daemon starts at 4:55 AM, enters watch mode at 5:00 AM, and exits at 10:00 AM. Adjust `--start-hour` and `--end-hour` to match your routine.
+| Command | What it does |
+| --- | --- |
+| `version` (or `--version`) | Print the installed package version. |
+| `doctor` | Check that the default Bluetooth adapter can start a scan. Reports the backend, the adapter, Linux controller names where available, and a permissions hint. |
+| `devices` (alias `discover`) | List matching scales with an opaque ID, RSSI, an estimated distance and a proximity bucket. The default scan takes 10 seconds. `--watch` streams one observation at a time until a deadline or signal, without connecting. |
+| `measure` | Return one reading. `--timeout` defaults to 60 seconds and covers discovery and measurement. Accepts `--unit kg|lb` and `--raw`. |
+| `watch` | Stream readings as JSON lines. `--timeout` ends the whole stream. Without it, runs until SIGTERM or Ctrl-C. Accepts `--unit` and `--raw`. |
+| `history` | Read the stored records the scale reports, oldest first, without clearing the scale. 60 second overall timeout by default. Accepts `--unit`. |
+| `capture --output FILE` | Record one GATT session to a new JSONL file through disconnect or deadline, even after a reading. See [Safety and privacy](#safety-and-privacy). |
+| `decode HEX` | Decode one checksummed frame. Hex can be contiguous or quoted with spaces. Offline. |
+| `spec` | Print the protocol summary, GATT UUIDs and the spec link. Offline. |
 
-## Usage
+For `devices`, `measure`, `watch`, `history` and `capture`, `--device` overrides the `RENPHO_SCALE_DEVICE` environment variable. Use an opaque ID from `devices`, an exact advertised name (case insensitive), or a native ID you supply locally. With neither, session commands connect to the first matching advertisement, so pass an opaque ID when more than one scale is nearby. Native IDs are never printed, and the same scale can have a different opaque ID on each host.
 
-```
-renpho_ble_listener.py discover [--timeout 10]
-renpho_ble_listener.py listen --mac <UUID> [--timeout 120]
-renpho_ble_listener.py watch --mac <UUID> [--start-hour 5] [--end-hour 10] [--capture-timeout 120] [--debug]
-```
+`devices` also takes `--tx-power DBM` (reference RSSI at 1 meter, default -59) and `--path-loss-exponent N` (default 2.0) to tune the distance estimate.
 
-### Commands
+## Output examples
 
-| Command | Description |
-|---------|-------------|
-| `discover` | Scan for nearby BLE devices. Step on your scale to find it. |
-| `listen` | Single capture session. Connects, captures one measurement, exits. |
-| `watch` | Persistent daemon mode. Scans during a time window, captures whenever the scale broadcasts. |
+All values below are synthetic. Real output is one compact line.
 
-### Output
-
-Weight data is saved to `data/weight/YYYY-MM-DD.json`:
+A reading, from `renpho-scale measure --unit kg`:
 
 ```json
 {
-  "measurements": [
+  "ok": true,
+  "operation": "measure",
+  "result": {
+    "device_id": "scale-example",
+    "weight": 63.12,
+    "unit": "kg",
+    "stable": true,
+    "source": "live_lock",
+    "impedance_ohm": 500,
+    "measured_at": "2030-01-01T00:00:00+00:00"
+  }
+}
+```
+
+`source` tells you how the session finished:
+
+| Source | Meaning |
+| --- | --- |
+| `live_lock` | The scale sent a final live reading. |
+| `stored` | A recent stored record arrived, for a weigh-in that happened just before the connection. |
+| `extended` | The scale sent an extended frame with a usable weight. |
+| `settled` | Three equal settling readings, then the scale shut down, disconnected or timed out without a final reading. |
+
+`measured_at` is when the client observed the reading in UTC, not when a stored weight was first taken. Zero or unavailable impedance is `null`.
+
+Signal strength, from `renpho-scale devices`. `result` is a list, and `proximity` is `immediate` below 0.5 m, `near` up to 3 m and `far` beyond. Distance is a rough log-distance estimate. People, walls and orientation change RSSI without any change in distance, and the three fields are `null` when there is no signal sample.
+
+```json
+{
+  "ok": true,
+  "operation": "devices",
+  "result": [
     {
-      "date": "2026-03-19",
-      "time": "06:32:17",
-      "weight_kg": 82.35,
-      "weight_lbs": 181.6,
-      "source": "renpho-ble",
-      "impedance": 1158,
-      "note": "final stable reading"
+      "id": "scale-example",
+      "name": "R-A009",
+      "rssi_dbm": -62,
+      "distance_m_estimate": 1.4125375446227544,
+      "proximity": "near"
     }
   ]
 }
 ```
 
-## Protocol Notes
+Stored records, from `renpho-scale history --unit kg`. `measured_at` is the host receive time minus the age the scale reports:
 
-The Renpho R-A009 uses a `55 AA` framed BLE protocol, different from the older QN-Scale format documented in most open-source projects. Key details:
-
-- **Service UUID:** `00001a10-0000-1000-8000-00805f9b34fb`
-- **Framing:** All packets start with `55 AA`, followed by command byte, length, payload, checksum
-- **Commands:**
-  - `0x90` — START MEASUREMENT (must be sent to initiate)
-  - `0x14` — Live weight data (streaming as you stabilize)
-  - `0x10` — Control/status packets
-  - `0x12` — Stored/offline measurements
-  - `0x95` — ACK stored measurement (clears from scale memory)
-- **Weight encoding:** Big-endian uint16 at payload offset, divided by 100 = kg
-- **Checksum:** Additive sum of all bytes (excluding `55 AA` header) mod 256
-- **Scale broadcasts for ~20-30 seconds** after stepping on — the listener must be running first
-
-## Project Structure
-
-```
-├── renpho_ble_listener.py   # Main script (discover, listen, watch)
-├── renpho_daemon.sh         # Shell wrapper for launchd
-├── launchd-example.plist    # Example launchd config
-├── config-example.json      # Example scale config
-├── data/
-│   └── weight/
-│       └── YYYY-MM-DD.json  # Daily weight measurements
-└── logs/
-    ├── renpho-weight.log    # Rotating daemon log (2MB × 3)
-    └── renpho-weight.alive  # Health check file
+```json
+{
+  "ok": true,
+  "operation": "history",
+  "result": [
+    {
+      "device_id": "scale-example",
+      "weight": 62.88,
+      "unit": "kg",
+      "stable": true,
+      "source": "stored",
+      "impedance_ohm": 496,
+      "measured_at": "2030-01-01T00:00:00+00:00"
+    }
+  ]
+}
 ```
 
-## Acknowledgments
+Decoding a frame offline, from `renpho-scale decode '55 AA 14 00 07 01 00 00 18 A8 01 F4 D0'`:
 
-Protocol reverse-engineered with help from:
-- [chvolkmann/renpho-ble-scale](https://github.com/chvolkmann/renpho-ble-scale) (TypeScript, FFE0 service)
-- [oliexdev/openScale](https://github.com/oliexdev/openScale) (Android, QN-Scale Java impl)
-- [OpenMQTTGateway community](https://community.openmqttgateway.com/t/integrate-qn-scale-with-bluetooth-ble-help-wanted/1586) (QN protocol discussion)
+```json
+{
+  "ok": true,
+  "operation": "decode",
+  "result": {
+    "command": 20,
+    "kind": "live",
+    "payload_length": 7,
+    "checksum": 208,
+    "status": 1,
+    "stable": true,
+    "weight_kg": 63.12,
+    "impedance_ohm": 500,
+    "unparsed_hex": ""
+  }
+}
+```
+
+A failure keeps the same shape. `error.hint` says what to try next:
+
+```json
+{
+  "ok": false,
+  "operation": "measure",
+  "error": {
+    "code": "timeout",
+    "message": "No usable reading arrived before the deadline.",
+    "hint": "Start the command before stepping on and stand still until the display locks."
+  }
+}
+```
+
+### Raw frames
+
+Add `--raw` to `measure` or `watch` to include received notifications. `measure --raw` puts them in `result.frames` on success, or in a top-level `frames` on failure. `watch --raw` emits each notification as its own envelope with `result.event: "frame"`. A frame carries `session`, `direction`, `elapsed_ms` and `hex`.
+
+### Repeat readings in watch
+
+`watch` drops a reading from the same device that is within 0.20 kg of one it emitted in the last five minutes. Dropped readings do not extend that window, and the memory lasts for one invocation.
+
+## Python API
+
+```python
+import asyncio
+from contextlib import aclosing
+
+from renpho_scale import discover, history, measure, watch
+
+
+async def main():
+    scales = await discover(timeout=10)
+    reading = await measure(timeout=60, device=scales[0].id if scales else None)
+    print(reading.weight_kg)
+    records = await history(timeout=60)
+    print(len(records))
+    async with aclosing(watch(timeout=120)) as readings:
+        async for reading in readings:
+            print(reading.weight_lb)
+
+
+asyncio.run(main())
+```
+
+The package exports `discover`, `measure`, `watch`, `history`, `watch_devices`, `Device`, `Measurement`, `FrameEvent` and `ScaleError`. `watch_devices()` is an async iterator of signal samples. `discover()` and `watch_devices()` take `tx_power` and `path_loss_exponent`. `measure()` and `watch()` take a `unit` and an optional `on_frame` callback. Failures raise `ScaleError` with the same codes as the CLI.
+
+`renpho_scale.protocol` exposes `checksum`, `encode_frame`, `decode_frame` and `decode` for offline use, with no Bluetooth initialized.
+
+## Platforms
+
+| | macOS | Linux |
+| --- | --- | --- |
+| Code | Python 3.11+, bleak | Python 3.11+, bleak |
+| Backend | CoreBluetooth | BlueZ |
+| Real R-A009 Mini | Verified Dec 13, 2026 | **Not yet verified** |
+| Tests | CI on macOS | CI on Ubuntu, no Bluetooth hardware |
+
+Windows is not supported.
+
+**macOS.** Allow Bluetooth for your terminal under System Settings, Privacy & Security, Bluetooth. macOS 12.0 through 12.2 can miss the scale because CoreBluetooth on those releases wants a service filter and the scale may not advertise its service. Use 12.3 or later.
+
+**Linux.** Install and start the system Bluetooth service (BlueZ 5.55 or newer) and power on the controller, for example with `bluetoothctl power on`. No pairing is needed. Run as your regular user in the `bluetooth` group where your distribution uses it, or use its equivalent Bluetooth permissions policy.
+
+On either platform, another BLE client that is connected when you step on can win the connection. A passing `doctor` confirms scanning, not a GATT connection.
+
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+    <img alt="renpho-scale architecture. A Renpho R-A009 Mini scale talks Bluetooth LE to one Python core built on bleak, through CoreBluetooth on macOS (verified on hardware) or BlueZ on Linux (not yet verified on hardware). The core holds the frame decoder, the session logic and the distance model, and feeds a Python API for your code and a JSON command line for agents and shells." src="docs/assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
+
+The scale advertises briefly when someone steps on. The client matches it by name, connects over GATT, writes a start command, and reads checksummed notifications. The first usable reading wins. If the scale holds a settled weight and then drops the link, the client can still return the last confirmed weight as `settled`. The only application write the package ever sends is the start command.
+
+## Protocol
+
+[docs/PROTOCOL.md](docs/PROTOCOL.md) documents the 55 AA frame layout, the checksum, the start handshake, every notification the decoder understands, and the session timeline. Each field is labeled as verified on hardware, verified from capture, or inferred. The live test passed on Dec 13, 2026 on an R-A009 Mini over macOS CoreBluetooth. It confirmed the lb start selector, the live and stored packet layouts, the checksums, the start acknowledgments and a `live_lock` result. The kg selector is still inferred.
+
+Live weight on the wire is in hundredths of a kilogram, even in lb mode.
+
+## Safety and privacy
+
+- **Read only.** The package sends only the start command. It never sends the stored record acknowledgment or any deletion, profile or configuration command, so `history` leaves the scale as it found it.
+- **No body composition, no saving.** It does not calculate body composition and it does not save readings anywhere. Impedance is passed through as a raw ohm value when the scale reports one.
+- **Readings are personal data.** Weight and impedance are health-related. Treat command output and `history` results accordingly, and keep them out of shared logs.
+- **No hardware identifiers in output.** Devices appear as opaque IDs. Native Bluetooth addresses and peripheral identifiers are never printed.
+- **Capture is redacted but not anonymous.** `capture` omits the device selector, address, peripheral identifier, opaque ID and advertisement data. Raw payloads can still contain weight and impedance. The file is created with user-only permissions, an existing file is never overwritten, and the CLI prints only counts and the reading source. Keep captures outside the repository and share them only through a private channel.
+- **Synthetic examples only.** Fixtures and docs use made-up weights. A repository check, `scripts/check_no_hardware_addresses.py`, rejects MAC addresses and peripheral UUIDs in tracked files without printing matches.
+
+## Status and limits
+
+- v0.1.0. Hardware verification covers one R-A009 Mini on macOS. Linux is covered by tests only.
+- Targets the R-A009 Mini. Other Renpho models are untested.
+- The scale advertises for a short window and sleeps. Start the command first, then step on.
+- `history` can return a partial or empty list if the session is short or the scale disconnects early.
+- Stored weights carry no absolute timestamp. `measured_at` is estimated from the reported age, and absolute ages were not independently checked.
+- Distance is a rough estimate from RSSI.
+- Not on PyPI. Install from the repository.
+- `renpho_ble_listener.py` and `renpho_daemon.sh` remain with their original behavior. The new CLI is a separate path and does not read or change their config, logs or data.
+
+## Development
+
+```sh
+python -m pip install -e '.[dev]'
+ruff check .
+ruff format --check .
+python scripts/check_no_hardware_addresses.py
+python -m pytest
+```
+
+The tests use no Bluetooth hardware.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

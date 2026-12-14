@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
@@ -20,7 +19,7 @@
         <integer>55</integer>
     </dict>
 
-    <!-- Do NOT use KeepAlive — the script exits intentionally at 10 AM.
+    <!-- Do NOT use KeepAlive - the script exits intentionally at 10 AM.
          launchd will re-launch it tomorrow at 4:55 AM. -->
 
     <key>StandardOutPath</key>

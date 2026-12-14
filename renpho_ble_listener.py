@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """
-Renpho R-A009 Mini Smart Body Fat Scale — BLE Weight Listener
+Renpho R-A009 Mini Smart Body Fat Scale - BLE Weight Listener
 
 Captures weight measurements from a Renpho R-A009 scale via BLE on macOS.
-Uses bleak for BLE communication (CoreBluetooth backend).
 
 Protocol: ES-26BB / ESCS20M variant (55 AA framing over service 0x1A10)
-  Based on openScale RenphoES26BBHandler.kt and ESCS20MHandler.kt
 
   Packet format: [55 AA] [cmd] [sub] [payload_len] [payload...] [checksum]
   Checksum: sum(all preceding bytes) & 0xFF
@@ -29,7 +27,7 @@ Protocol: ES-26BB / ESCS20M variant (55 AA framing over service 0x1A10)
     0x95 = ACK stored measurement: 55 AA 95 00 01 01 96
 
   Also supports legacy QN protocol (service 0xFFE0, no 55 AA framing)
-  for older Renpho ES-26R / FitIndex models.
+  for compatible older models.
 
 Usage:
     python3 scripts/renpho_ble_listener.py discover
@@ -165,7 +163,7 @@ def parse_live_weight(payload: bytes) -> dict | None:
     # final = type is 0x01 or 0x11 (stable reading)
     is_final = ptype in (0x01, 0x11)
 
-    # Extract weight — try uint32 if payload is long enough, else uint16
+    # Extract weight - try uint32 if payload is long enough, else uint16
     if len(payload) >= 5:
         weight_raw = struct.unpack(">I", payload[1:5])[0]
     else:
@@ -195,7 +193,7 @@ def parse_live_weight(payload: bytes) -> dict | None:
 def parse_stored_weight(payload: bytes) -> dict | None:
     """Parse a 0x15 stored/offline weight payload.
 
-    Layout (from RenphoES26BBHandler):
+    Layout:
       payload[0:4]  = weight uint32 BE / 100 -> kg
       payload[4:6]  = impedance uint16 BE
       payload[6:10] = seconds ago uint32 BE
@@ -317,7 +315,7 @@ def save_measurement(weight_kg: float, weight_lbs: float, source_note: str = "",
                     )
                     return filepath
             except (KeyError, ValueError):
-                pass  # Malformed last entry — save anyway
+                pass  # Malformed last entry - save anyway
 
         existing.setdefault("measurements", []).append(measurement)
     else:
@@ -774,7 +772,7 @@ async def watch_mode(mac: str, start_hour: int = 5, end_hour: int = 10,
     After capture (or timeout), resumes scanning. Exits cleanly when the
     time window closes.
 
-    This is NOT a polling loop — it uses BleakScanner's detection callback
+    This is NOT a polling loop - it uses BleakScanner's detection callback
     for event-driven discovery, sleeping between scan windows to save power.
     """
     # ── Set up rotating file log for daemon mode ──
@@ -806,7 +804,7 @@ async def watch_mode(mac: str, start_hour: int = 5, end_hour: int = 10,
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
 
-    # ── Health check file — touched each scan loop ──
+    # ── Health check file - touched each scan loop ──
     health_file = log_dir / "renpho-weight.alive"
 
     log.info(f"Watch mode: persistent BLE listener for {mac}")
@@ -841,13 +839,13 @@ async def watch_mode(mac: str, start_hour: int = 5, end_hour: int = 10,
             if now.hour >= end_hour:
                 log.info(f"Past {end_hour}:00. Window closed for today. Exiting.")
                 return
-            # Before window — sleep until it opens
+            # Before window - sleep until it opens
             wake_at = now.replace(hour=start_hour, minute=0, second=0, microsecond=0)
             if wake_at <= now:
                 wake_at += timedelta(days=1)
             sleep_secs = (wake_at - now).total_seconds()
             log.info(f"Before window. Sleeping {sleep_secs:.0f}s until {wake_at.strftime('%H:%M')}...")
-            # Sleep interruptibly — check shutdown every 30s
+            # Sleep interruptibly - check shutdown every 30s
             slept = 0
             while slept < sleep_secs and not shutdown_event.is_set():
                 chunk = min(30, sleep_secs - slept)
@@ -904,12 +902,12 @@ async def watch_mode(mac: str, start_hour: int = 5, end_hour: int = 10,
             return
 
         if found_device[0] is None:
-            # No scale seen — loop back and scan again
+            # No scale seen - loop back and scan again
             continue
 
         # Scale detected! Run capture.
         device = found_device[0]
-        log.info(f"Scale detected: {device.name} ({device.address}) — starting capture...")
+        log.info(f"Scale detected: {device.name} ({device.address}) - starting capture...")
 
         try:
             await listen_for_weight(mac=mac, timeout=capture_timeout)
