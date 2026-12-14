@@ -6,13 +6,15 @@ import math
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
+from typing import Literal
 
 from .. import api
 from ..errors import ScaleError
-from ..model import Device, FrameEvent
+from ..model import Device, FrameEvent, Measurement
 from ..stored import StoredRecords
 from ..transport import Transport
 from .config import Config
+from .exporter import export_jsonl
 from .importer import import_jsonl
 from .store import Clock, Counts, Store, utc_now
 from .sync import SyncSink, SyncWorker
@@ -76,6 +78,26 @@ class Daemon:
     def _quiet(self) -> tuple[bool, float | None]:
         return self.config.quiet_window.status(self.clock(), self.config.timezone)
 
+    def _export(self) -> None:
+        settings = self.config.jsonl_export
+        if settings.enabled and settings.path is not None:
+            try:
+                export_jsonl(
+                    settings.path,
+                    self.store,
+                    import_path=self.config.import_config.path,
+                )
+            except (OSError, ScaleError, RuntimeError, ValueError):
+                LOG.warning("daemon_export_failed")
+
+    def _save_reading(
+        self, reading: Measurement, origin: Literal["live", "history"]
+    ) -> bool:
+        inserted = self.store.insert_measurement(reading, origin)
+        if inserted:
+            self._export()
+        return inserted
+
     async def backfill(self, timeout: float = 60) -> Counts:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ScaleError(
@@ -98,7 +120,7 @@ class Daemon:
             raise ScaleError(error.code) from None
         counts = Counts()
         for reading in records:
-            counts.record(self.store.insert_measurement(reading, "history"))
+            counts.record(self._save_reading(reading, "history"))
         return counts
 
     async def _listen(self, timeout: float, counts: RunCounts) -> None:
@@ -115,9 +137,7 @@ class Daemon:
                 # The live reading has priority over a matching stored frame.
                 # Flush even when stopping or when the connection failed.
                 for reading in sorted(records.records, key=lambda row: row.measured_at):
-                    counts.history.record(
-                        self.store.insert_measurement(reading, "history")
-                    )
+                    counts.history.record(self._save_reading(reading, "history"))
                 session, records = None, None
 
         def on_frame(frame: FrameEvent) -> None:
@@ -141,7 +161,7 @@ class Daemon:
         ) as stream:
             async for reading in stream:
                 reading = replace(reading, measured_at=self.clock())
-                counts.live.record(self.store.insert_measurement(reading, "live"))
+                counts.live.record(self._save_reading(reading, "live"))
 
     def _import(self, counts: RunCounts) -> None:
         settings = self.config.import_config
@@ -168,6 +188,8 @@ class Daemon:
             await self.sleep(delay)
 
     async def run(self, stop_event: asyncio.Event) -> RunCounts:
+        if not stop_event.is_set():
+            self._export()
         if not self.worker.sinks:
             return await self._collect(stop_event)
         async with asyncio.TaskGroup() as tasks:

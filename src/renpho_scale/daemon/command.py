@@ -8,8 +8,10 @@ from datetime import date
 
 from ..errors import ScaleError
 from .config import load_config
+from .exporter import check_export_path, export_jsonl
 from .importer import check_import_path, import_jsonl
 from .loop import Daemon
+from .status import daemon_status
 from .store import Store
 from .sync import SyncWorker, build_sinks, check_health
 
@@ -31,7 +33,15 @@ async def _run_until_signal(daemon: Daemon) -> dict:
 async def execute(args) -> dict:
     config = load_config(args.config)
     action = args.daemon_command
+    if action == "status":
+        try:
+            return await daemon_status(config, health=args.health)
+        except (OSError, sqlite3.Error):
+            raise ScaleError("daemon_store_failed") from None
     importing = action == "import"
+    output = config.jsonl_export.path
+    if action == "export" and output is None:
+        raise ScaleError("invalid_request", "Configure a JSONL export path.")
     sinks = build_sinks(config) if action in ("run", "sync", "sinks") else []
     path = (
         args.path if importing and args.path is not None else config.import_config.path
@@ -41,6 +51,8 @@ async def execute(args) -> dict:
     if path is not None:
         try:
             check_import_path(config.store_path, path)
+            if importing and output is not None:
+                check_export_path(output, config.store_path, path)
         except (OSError, RuntimeError, ValueError):
             raise ScaleError("daemon_import_failed") from None
 
@@ -51,6 +63,11 @@ async def execute(args) -> dict:
             tolerance_seconds=config.dedupe_tolerance_seconds,
             sync_sinks=tuple(sink.name for sink in config.sinks if sink.enabled),
         ) as store:
+            if action == "export":
+                try:
+                    return {"exported": export_jsonl(output, store, import_path=path)}
+                except (OSError, RuntimeError, ValueError):
+                    raise ScaleError("daemon_export_failed") from None
             if action == "sinks":
                 health = await asyncio.gather(*(check_health(sink) for sink in sinks))
                 checks = {

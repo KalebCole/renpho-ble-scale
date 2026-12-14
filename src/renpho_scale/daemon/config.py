@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..errors import ScaleError
 from ..protocol import Unit
+from .exporter import check_export_path
 from .sync import SINK_TYPES
 
 DEFAULT_CONFIG = Path("~/.config/renpho-ble-daemon/config.toml")
@@ -68,6 +69,12 @@ class ImportConfig:
 
 
 @dataclass(frozen=True)
+class JsonlExportConfig:
+    path: Path | None = None
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
 class SinkConfig:
     name: str
     type: str
@@ -87,6 +94,8 @@ class Config:
     dedupe_tolerance_seconds: float = 600
     sinks: tuple[SinkConfig, ...] = ()
     config_dir: Path = Path(".")
+    config_path: Path = DEFAULT_CONFIG
+    jsonl_export: JsonlExportConfig = JsonlExportConfig()
 
 
 def _section(data: dict, key: str) -> dict:
@@ -185,16 +194,29 @@ def load_config(path: Path | None = None) -> Config:
 
         quiet = _section(data, "quiet_window")
         imports = _section(data, "import")
+        export = _section(data, "jsonl_export")
         enabled = quiet.get("enabled", True)
         device = data.get("device")
         if type(enabled) is not bool or (
             device is not None and not isinstance(device, str)
         ):
             raise ValueError
+        store_path = _path(data.get("store_path", str(DEFAULT_STORE)), location.parent)
+        input_path = (
+            _path(imports["path"], location.parent) if "path" in imports else None
+        )
+        output_path = (
+            _path(export["path"], location.parent) if "path" in export else None
+        )
+        export_enabled = export.get("enabled", False)
+        if type(export_enabled) is not bool:
+            raise ValueError
+        if export_enabled and output_path is None:
+            raise ScaleError("invalid_request", "Enabled JSONL export requires a path.")
+        if output_path is not None:
+            check_export_path(output_path, store_path, input_path)
         return Config(
-            store_path=_path(
-                data.get("store_path", str(DEFAULT_STORE)), location.parent
-            ),
+            store_path=store_path,
             timezone=ZoneInfo(data.get("timezone", DEFAULT_TIMEZONE)),
             quiet_window=QuietWindow(
                 _hhmm(quiet.get("start", "05:00")),
@@ -204,7 +226,7 @@ def load_config(path: Path | None = None) -> Config:
             unit=_unit(data.get("unit", "lb")),
             device=device,
             import_config=ImportConfig(
-                _path(imports["path"], location.parent) if "path" in imports else None,
+                input_path,
                 _unit(imports.get("weight_unit", "kg")),
                 _seconds(imports.get("interval_seconds", 600)),
             ),
@@ -213,6 +235,8 @@ def load_config(path: Path | None = None) -> Config:
             ),
             sinks=_sinks(data.get("sinks", [])),
             config_dir=location.parent,
+            config_path=location,
+            jsonl_export=JsonlExportConfig(output_path, export_enabled),
         )
     except (
         OSError,
