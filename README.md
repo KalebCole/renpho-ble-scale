@@ -247,7 +247,7 @@ The scale advertises briefly when someone steps on. The client matches it by nam
 
 Live weight on the wire is in hundredths of a kilogram, even in lb mode.
 
-## Daemon (preview)
+## Daemon
 
 The daemon collects readings into a local SQLite database. It listens for live
 readings outside quiet hours and collects stored records from the same
@@ -255,9 +255,17 @@ connection. It never acknowledges or clears records on the scale.
 
 ```sh
 renpho-scale daemon run --config config-daemon-example.toml
+renpho-scale daemon status --config config-daemon-example.toml
 renpho-scale daemon import --config config-daemon-example.toml measurements.jsonl
 renpho-scale daemon backfill --config config-daemon-example.toml --timeout 60
+renpho-scale daemon export --config config-daemon-example.toml --once
 ```
+
+See the [daemon guide](docs/DAEMON.md) for all settings, the SQLite schema,
+and service setup. On macOS, copy [the LaunchAgent example](launchd-daemon-example.plist)
+and replace its paths before loading it. Keep the executable in a virtual
+environment pinned to one Python interpreter and grant Bluetooth permission
+to the process macOS identifies. The guide also includes a Linux user service.
 
 See [the example config](config-daemon-example.toml) for the store path, time
 zone, Bluetooth unit, optional device selector, and import settings. Without
@@ -269,14 +277,22 @@ relative to the config file.
 
 Quiet hours default to 05:00 to 10:00 in `America/Los_Angeles`. They can span
 midnight or be disabled. During quiet hours Bluetooth is paused, including
-one-shot backfill. If an import path is configured, the daemon reads the file
-on entry, at the configured interval, and once at the end of quiet hours.
+one-shot backfill. Use that time for another Bluetooth listener so the two
+clients do not compete for the scale. If an import path is configured, the
+daemon reads the file on entry, at the configured interval, and once at the
+end of quiet hours.
 `daemon import` can run at any time and uses the configured path if no path is
 given. A JSONL measurements file has one object per line, with an offset-aware
 ISO 8601 `timestamp`, numeric `weight`, and optional integer `impedance`.
 The importer reads complete lines only and leaves the input file unchanged.
 It resumes at the last consumed byte after checking the consumed prefix,
 and rereads the file if it was replaced, shortened, or rewritten in place.
+
+Set `[jsonl_export]` to write the same format to a separate file. Export uses
+kilograms, skips imported readings, and resumes without repeating lines.
+`daemon status` reports reading counts, the quiet window, import progress,
+and sink status even before the store exists. It reads local state only;
+add `--health` to check enabled sinks.
 
 The store keeps kilograms, UTC timestamps, and dates in the configured time
 zone. A day's counted reading is its earliest one. Live readings deduplicate
@@ -334,8 +350,8 @@ using bearer authentication:
 [{"type":"weight","value":63.12,"unit":"kg","date":"2030-01-02","timestamp":"2030-01-03T01:02:00+00:00","source":"renpho-scale"}]
 ```
 
-`date` is the configured local day and `timestamp` is in UTC. Impedance
-stays in SQLite. Health checks read `/api/health`.
+`date` is the configured local day and `timestamp` is in UTC. The sink does
+not send impedance. Health checks read `/api/health`.
 
 ## Safety and privacy
 
