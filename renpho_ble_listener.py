@@ -3,10 +3,8 @@
 Renpho R-A009 Mini Smart Body Fat Scale - BLE Weight Listener
 
 Captures weight measurements from a Renpho R-A009 scale via BLE on macOS.
-Uses bleak for BLE communication (CoreBluetooth backend).
 
 Protocol: ES-26BB / ESCS20M variant (55 AA framing over service 0x1A10)
-  Based on openScale RenphoES26BBHandler.kt and ESCS20MHandler.kt
 
   Packet format: [55 AA] [cmd] [sub] [payload_len] [payload...] [checksum]
   Checksum: sum(all preceding bytes) & 0xFF
@@ -29,7 +27,7 @@ Protocol: ES-26BB / ESCS20M variant (55 AA framing over service 0x1A10)
     0x95 = ACK stored measurement: 55 AA 95 00 01 01 96
 
   Also supports legacy QN protocol (service 0xFFE0, no 55 AA framing)
-  for older Renpho ES-26R / FitIndex models.
+  for compatible older models.
 
 Usage:
     python3 scripts/renpho_ble_listener.py discover
@@ -195,7 +193,7 @@ def parse_live_weight(payload: bytes) -> dict | None:
 def parse_stored_weight(payload: bytes) -> dict | None:
     """Parse a 0x15 stored/offline weight payload.
 
-    Layout (from RenphoES26BBHandler):
+    Layout:
       payload[0:4]  = weight uint32 BE / 100 -> kg
       payload[4:6]  = impedance uint16 BE
       payload[6:10] = seconds ago uint32 BE

@@ -175,7 +175,7 @@ The API exposes `Device`, `Measurement`, `FrameEvent` and `ScaleError`.
 returns a list of stored measurements. `measure()` and `watch()` accept a
 `unit` and an optional `on_frame` callback. For offline use,
 `renpho_scale.protocol` exposes `checksum`, `encode_frame`, `decode_frame`
-and `decode` without loading Bleak. The [fixtures](tests/fixtures/frames.json)
+and `decode` without initializing Bluetooth. The [fixtures](tests/fixtures/frames.json)
 contain synthetic weights and recomputed checksums.
 
 ### Bluetooth setup
@@ -184,10 +184,10 @@ contain synthetic weights and recomputed checksums.
   Settings > Privacy & Security > Bluetooth. macOS 12.0 through 12.2 can miss
   the R-A009 because CoreBluetooth on those releases requires a service filter
   and this scale may omit its service from advertisements. Use 12.3 or later.
-- **Linux:** Install and start BlueZ (Bleak requires BlueZ 5.55 or newer); power
+- **Linux:** Install and start the system Bluetooth service (5.55 or newer); power
   on the controller, for example with `bluetoothctl power on`. No pairing is
   needed. Run as your regular user in the `bluetooth` group where the
-  distribution uses it, or use the distro's equivalent BlueZ D-Bus policy.
+  distribution uses it, or use the distro's equivalent Bluetooth permissions policy.
 - If another BLE client is connected when you step on, it may win the connection.
   To avoid competition, run the CLI when the other client is outside its scan
   window. A successful `doctor` confirms scanning, not a GATT connection.
