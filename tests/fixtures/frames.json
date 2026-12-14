@@ -1,0 +1,213 @@
+[
+  {
+    "name": "start_kg",
+    "hex": "55aa9000040100000094",
+    "decoded": {
+      "command": 144,
+      "payload_length": 4,
+      "checksum": 148,
+      "unparsed_hex": "",
+      "kind": "start",
+      "display_unit": 1,
+      "byte_1": 0,
+      "mode": 0,
+      "byte_3": 0
+    }
+  },
+  {
+    "name": "start_lb",
+    "hex": "55aa9000040200000095",
+    "decoded": {
+      "command": 144,
+      "payload_length": 4,
+      "checksum": 149,
+      "unparsed_hex": "",
+      "kind": "start",
+      "display_unit": 2,
+      "byte_1": 0,
+      "mode": 0,
+      "byte_3": 0
+    }
+  },
+  {
+    "name": "callback",
+    "hex": "55aa1000010111",
+    "decoded": {
+      "command": 16,
+      "payload_length": 1,
+      "checksum": 17,
+      "unparsed_hex": "",
+      "kind": "callback",
+      "value": 1
+    }
+  },
+  {
+    "name": "status",
+    "hex": "55aa11000501020104001d",
+    "decoded": {
+      "command": 17,
+      "payload_length": 5,
+      "checksum": 29,
+      "unparsed_hex": "",
+      "kind": "status",
+      "power": 1,
+      "display_unit": 2,
+      "status_byte_2": 1,
+      "stored_count": 4,
+      "status_byte_4": 0
+    }
+  },
+  {
+    "name": "status_short",
+    "hex": "55aa1100010011",
+    "decoded": {
+      "command": 17,
+      "payload_length": 1,
+      "checksum": 17,
+      "unparsed_hex": "",
+      "kind": "status",
+      "power": 0
+    }
+  },
+  {
+    "name": "settling",
+    "hex": "55aa1400070000000dfd000024",
+    "decoded": {
+      "command": 20,
+      "payload_length": 7,
+      "checksum": 36,
+      "unparsed_hex": "",
+      "kind": "live",
+      "status": 0,
+      "stable": false,
+      "weight_kg": 35.81,
+      "impedance_ohm": null
+    }
+  },
+  {
+    "name": "settling_alt",
+    "hex": "55aa1400071000000e09000041",
+    "decoded": {
+      "command": 20,
+      "payload_length": 7,
+      "checksum": 65,
+      "unparsed_hex": "",
+      "kind": "live",
+      "status": 16,
+      "stable": false,
+      "weight_kg": 35.93,
+      "impedance_ohm": null
+    }
+  },
+  {
+    "name": "locked",
+    "hex": "55aa1400070100000e0a01e71b",
+    "decoded": {
+      "command": 20,
+      "payload_length": 7,
+      "checksum": 27,
+      "unparsed_hex": "",
+      "kind": "live",
+      "status": 1,
+      "stable": true,
+      "weight_kg": 35.94,
+      "impedance_ohm": 487
+    }
+  },
+  {
+    "name": "locked_alt",
+    "hex": "55aa1400071100000e0a000043",
+    "decoded": {
+      "command": 20,
+      "payload_length": 7,
+      "checksum": 67,
+      "unparsed_hex": "",
+      "kind": "live",
+      "status": 17,
+      "stable": true,
+      "weight_kg": 35.94,
+      "impedance_ohm": null
+    }
+  },
+  {
+    "name": "unknown_phase",
+    "hex": "55aa1400072100000e0a000053",
+    "decoded": {
+      "command": 20,
+      "payload_length": 7,
+      "checksum": 83,
+      "unparsed_hex": "",
+      "kind": "live",
+      "status": 33,
+      "stable": false,
+      "weight_kg": 35.94,
+      "impedance_ohm": null
+    }
+  },
+  {
+    "name": "zero_lock",
+    "hex": "55aa140007010000000000001b",
+    "decoded": {
+      "command": 20,
+      "payload_length": 7,
+      "checksum": 27,
+      "unparsed_hex": "",
+      "kind": "live",
+      "status": 1,
+      "stable": true,
+      "weight_kg": 0,
+      "impedance_ohm": null
+    }
+  },
+  {
+    "name": "stored",
+    "hex": "55aa15000b00000d1001f700010203023c",
+    "decoded": {
+      "command": 21,
+      "payload_length": 11,
+      "checksum": 60,
+      "unparsed_hex": "02",
+      "kind": "stored",
+      "weight_kg": 33.44,
+      "impedance_ohm": 503,
+      "seconds_ago": 66051
+    }
+  },
+  {
+    "name": "extended",
+    "hex": "55aa18000b01020300000e0a01e700133b",
+    "decoded": {
+      "command": 24,
+      "payload_length": 11,
+      "checksum": 59,
+      "unparsed_hex": "0013",
+      "kind": "extended",
+      "prefix_hex": "010203",
+      "weight_kg": 35.94,
+      "impedance_ohm": 487
+    }
+  },
+  {
+    "name": "stored_ack",
+    "hex": "55aa9500010196",
+    "decoded": {
+      "command": 149,
+      "payload_length": 1,
+      "checksum": 150,
+      "unparsed_hex": "",
+      "kind": "stored_ack",
+      "value": 1
+    }
+  },
+  {
+    "name": "future_opcode",
+    "hex": "55aa7e0002dead0a",
+    "decoded": {
+      "command": 126,
+      "payload_length": 2,
+      "checksum": 10,
+      "unparsed_hex": "dead",
+      "kind": "unknown"
+    }
+  }
+]

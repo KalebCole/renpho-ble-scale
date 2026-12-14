@@ -1,6 +1,6 @@
 #!/bin/bash
 # Renpho R-A009 BLE Weight Daemon
-# Runs via launchd. Uses persistent watch mode — stays alive from 5-10 AM,
+# Runs via launchd. Uses persistent watch mode - stays alive from 5-10 AM,
 # passively scanning BLE for the scale. When scale broadcasts, connects,
 # captures weight, saves to data/weight/, then resumes scanning.
 #

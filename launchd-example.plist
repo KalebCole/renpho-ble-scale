@@ -20,7 +20,7 @@
         <integer>55</integer>
     </dict>
 
-    <!-- Do NOT use KeepAlive — the script exits intentionally at 10 AM.
+    <!-- Do NOT use KeepAlive - the script exits intentionally at 10 AM.
          launchd will re-launch it tomorrow at 4:55 AM. -->
 
     <key>StandardOutPath</key>

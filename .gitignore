@@ -5,3 +5,10 @@ data/weight/*.json
 !config-example.json
 logs/
 *.log
+
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
