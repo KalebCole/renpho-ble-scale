@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" role="img" aria-labelledby="t d">
-<title id="t">renpho-scale architecture, v0.1.0</title>
+<title id="t">renpho-scale architecture, v0.2.1</title>
 <desc id="d">A Renpho R-A009 Mini scale talks Bluetooth LE to one Python core built on bleak. On macOS the transport is CoreBluetooth, verified on hardware. On Linux it is BlueZ, not yet verified on hardware. The core holds the 55 AA frame decoder, the session state machine and the signal-strength distance model. The core feeds a Python API with discover, measure, watch, history and watch_devices, and a renpho-scale command line with nine commands. The Python API returns objects to your code. The command line prints JSON envelopes to agents and shells.</desc>
 <defs>
 <marker id="head" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1.5 L8.5 5 L1 8.5" fill="none" stroke="#8f98a3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>

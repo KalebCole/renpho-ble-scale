@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
-    <img alt="renpho-scale v0.1.0 for macOS and Linux, written in Python: a JSON-first command line and Python API for the Renpho R-A009 Mini scale. Two reading cards, a live 63.12 kg result and a dashed stored 62.88 kg result, sit beside a terminal showing a measure command and its JSON result." src="docs/assets/hero-light.svg" width="100%">
+    <img alt="renpho-scale v0.2.1 for macOS and Linux, written in Python: a JSON-first command line and Python API for the Renpho R-A009 Mini scale. Two reading cards, a live 63.12 kg result and a dashed stored 62.88 kg result, sit beside a terminal showing a measure command and its JSON result." src="docs/assets/hero-light.svg" width="100%">
   </picture>
 </p>
 
@@ -364,7 +364,7 @@ not send impedance. Health checks read `/api/health`.
 
 ## Status and limits
 
-- v0.1.0. Hardware verification covers one R-A009 Mini on macOS. Linux is covered by tests only.
+- v0.2.1. Hardware verification covers one R-A009 Mini on macOS. Linux is covered by tests only.
 - Targets the R-A009 Mini. Other Renpho models are untested.
 - The scale advertises for a short window and sleeps. Start the command first, then step on.
 - `history` can return a partial or empty list if the session is short or the scale disconnects early.
