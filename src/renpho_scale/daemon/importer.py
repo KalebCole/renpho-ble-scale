@@ -1,18 +1,21 @@
 """Read complete JSONL lines without modifying or locking the input."""
 
+import hashlib
 import json
-import math
 import os
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 from zoneinfo import ZoneInfo
 
 from ..errors import ScaleError
+from ..model import MAX_WEIGHT_KG
 from ..protocol import Unit
 from .store import Counts, ImportState, Store
 
 MAX_IMPEDANCE = (1 << 63) - 1
+HASH_CHUNK_SIZE = 64 * 1024
 
 
 def check_import_path(store_path: Path, input_path: Path) -> None:
@@ -53,16 +56,26 @@ def _parse(
     at = at.astimezone(UTC)
     # Reject timestamps that cannot be represented in the store's local date.
     at.astimezone(zone)
-    if not math.isfinite(weight) or weight <= 0:
-        raise ValueError
     if impedance is not None and (
         type(impedance) is not int or not 0 <= impedance <= MAX_IMPEDANCE
     ):
         raise ValueError
     kg = float(weight) if unit == "kg" else weight * 0.45359237
-    if kg <= 0:
+    if not 0 < kg <= MAX_WEIGHT_KG:
         raise ValueError
     return at, kg, impedance or None
+
+
+def _read_prefix(file: BinaryIO, limit: int):
+    digest = hashlib.sha256()
+    remaining = limit
+    while remaining:
+        chunk = file.read(min(remaining, HASH_CHUNK_SIZE))
+        if not chunk:
+            return None
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest
 
 
 def import_jsonl(path: Path, store: Store, weight_unit: Unit = "kg") -> Counts:
@@ -76,18 +89,23 @@ def import_jsonl(path: Path, store: Store, weight_unit: Unit = "kg") -> Counts:
         if not stat.S_ISREG(info.st_mode):
             raise OSError("Import requires a regular file.")
         offset = 0
+        digest = hashlib.sha256()
         if (
             previous is not None
+            and previous.prefix_sha256 is not None
             and (previous.device, previous.inode) == (info.st_dev, info.st_ino)
-            and info.st_size >= previous.size
+            and 0 <= previous.byte_offset <= previous.size <= info.st_size
         ):
-            offset = previous.byte_offset
+            prefix = _read_prefix(file, previous.byte_offset)
+            if prefix is not None and prefix.hexdigest() == previous.prefix_sha256:
+                offset, digest = previous.byte_offset, prefix
         file.seek(offset)
         # Read only up to the size we observed at open, even if a writer appends.
         while offset < info.st_size:
             line = file.readline(info.st_size - offset)
             if not line.endswith(b"\n"):
                 break
+            digest.update(line)
             offset += len(line)
             try:
                 at, weight, impedance = _parse(line, weight_unit, store.timezone)
@@ -106,6 +124,9 @@ def import_jsonl(path: Path, store: Store, weight_unit: Unit = "kg") -> Counts:
                 )
             )
         store.save_import_state(
-            source, ImportState(info.st_ino, info.st_dev, offset, info.st_size)
+            source,
+            ImportState(
+                info.st_ino, info.st_dev, offset, info.st_size, digest.hexdigest()
+            ),
         )
     return counts

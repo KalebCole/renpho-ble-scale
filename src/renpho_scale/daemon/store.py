@@ -18,6 +18,8 @@ Clock = Callable[[], datetime]
 Origin = Literal["live", "history", "import"]
 Source = Literal["live_lock", "stored", "extended", "settled", "import"]
 
+IMPORT_PREFIX_MIGRATION = "ALTER TABLE import_state ADD COLUMN prefix_sha256 TEXT"
+
 MIGRATIONS = (
     (
         """
@@ -48,6 +50,7 @@ MIGRATIONS = (
         )
         """,
     ),
+    (IMPORT_PREFIX_MIGRATION,),
     (
         """
         CREATE TABLE sync_outbox (
@@ -105,6 +108,7 @@ class ImportState:
     device: int
     byte_offset: int
     size: int
+    prefix_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,6 +197,17 @@ class Store:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version > len(MIGRATIONS):
                 raise sqlite3.DatabaseError("Unsupported store schema.")
+            if (
+                version == 2
+                and self._db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sync_outbox'"
+                ).fetchone()
+            ):
+                # The earlier sync branch already added the outbox at version 2.
+                # Bring it to version 3 by adding only the missing import column.
+                self._db.execute(IMPORT_PREFIX_MIGRATION)
+                self._db.execute("PRAGMA user_version=3")
+                version = 3
             for index in range(version, len(MIGRATIONS)):
                 for statement in MIGRATIONS[index]:
                     self._db.execute(statement)
@@ -493,7 +508,7 @@ class Store:
 
     def import_state(self, path: Path) -> ImportState | None:
         row = self._db.execute(
-            "SELECT inode, device, byte_offset, size FROM import_state WHERE path = ?",
+            "SELECT inode, device, byte_offset, size, prefix_sha256 FROM import_state WHERE path = ?",
             (str(path),),
         ).fetchone()
         return ImportState(*row) if row is not None else None
@@ -501,12 +516,15 @@ class Store:
     def save_import_state(self, path: Path, state: ImportState) -> None:
         self._db.execute(
             """
-            INSERT INTO import_state (path, inode, device, byte_offset, size, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO import_state (
+                path, inode, device, byte_offset, size, updated_at, prefix_sha256
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 inode = excluded.inode, device = excluded.device,
                 byte_offset = excluded.byte_offset, size = excluded.size,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                prefix_sha256 = excluded.prefix_sha256
             """,
             (
                 str(path),
@@ -515,5 +533,6 @@ class Store:
                 state.byte_offset,
                 state.size,
                 _utc_text(self.clock()),
+                state.prefix_sha256,
             ),
         )

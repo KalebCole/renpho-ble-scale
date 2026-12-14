@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -13,8 +14,9 @@ import pytest
 from renpho_scale import ScaleError, cli
 from renpho_scale.daemon import command
 from renpho_scale.daemon.config import Config, QuietWindow, load_config
+from renpho_scale.daemon.importer import import_jsonl
 from renpho_scale.daemon.loop import Daemon
-from renpho_scale.daemon.store import MIGRATIONS, Store
+from renpho_scale.daemon.store import MIGRATIONS, Counts, Store
 from renpho_scale.daemon.sync import (
     SINK_TYPES,
     DayReading,
@@ -82,7 +84,90 @@ def test_v1_store_migrates_with_existing_readings(tmp_path):
         assert result["example"].synced == 1
         assert sink.pushes[0].value == EXAMPLE_WEIGHT
         assert store.count() == 1
-    assert fetch(path, "PRAGMA user_version") == [(2,)]
+    assert fetch(path, "PRAGMA user_version") == [(3,)]
+
+
+@pytest.mark.parametrize("old_sync", [False, True], ids=["core-v2", "sync-v2"])
+def test_v2_stores_upgrade_preserving_checkpoints_and_delivery(tmp_path, old_sync):
+    source = (tmp_path / "example.jsonl").resolve()
+    timestamp = NOW.isoformat()
+    contents = (
+        json.dumps({"timestamp": timestamp, "weight": EXAMPLE_WEIGHT}) + "\n"
+    ).encode()
+    source.write_bytes(contents)
+    stats = source.stat()
+    digest = hashlib.sha256(contents).hexdigest()
+
+    path = tmp_path / "readings.sqlite"
+    with sqlite3.connect(path) as db:
+        for stmt in MIGRATIONS[0] + MIGRATIONS[2 if old_sync else 1]:
+            db.execute(stmt)
+        db.execute("PRAGMA user_version=2")
+        reading = db.execute(
+            """
+            INSERT INTO readings (
+                device_id, measured_at_utc, local_date, weight_kg, source,
+                origin, time_estimated, dedupe_key, created_at
+            ) VALUES ('jsonl-import', ?, ?, ?, 'import', 'import', 0, 'example', ?)
+            """,
+            (timestamp, DAY, EXAMPLE_WEIGHT, timestamp),
+        )
+        db.execute(
+            """
+            INSERT INTO import_state (path, inode, device, byte_offset, size, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(source),
+                stats.st_ino,
+                stats.st_dev,
+                stats.st_size,
+                stats.st_size,
+                timestamp,
+            ),
+        )
+        if old_sync:
+            db.execute(
+                """
+                INSERT INTO sync_outbox (
+                    sink, local_date, metric, reading_id, value, status, attempts,
+                    synced_value, updated_at
+                ) VALUES ('example', ?, 'weight', ?, ?, 'synced', 1, ?, ?)
+                """,
+                (
+                    DAY,
+                    reading.lastrowid,
+                    EXAMPLE_WEIGHT,
+                    str(EXAMPLE_WEIGHT),
+                    timestamp,
+                ),
+            )
+            db.execute(
+                """
+                INSERT INTO sync_log (sink, local_date, metric, outcome, ts)
+                VALUES ('example', ?, 'weight', 'synced', ?)
+                """,
+                (DAY, timestamp),
+            )
+        else:
+            db.execute("UPDATE import_state SET prefix_sha256 = ?", (digest,))
+    db.close()
+
+    with Store(path, ZONE, clock=lambda: NOW) as store:
+        checkpoint = store.import_state(source)
+        assert checkpoint.byte_offset == stats.st_size
+        assert checkpoint.prefix_sha256 == (None if old_sync else digest)
+        assert import_jsonl(source, store) == (
+            Counts(seen=1, duplicate=1) if old_sync else Counts()
+        )
+        assert store.import_state(source).prefix_sha256 == digest
+        assert store.count() == 1
+        sink = InMemorySink("example")
+        result = asyncio.run(SyncWorker(store, (sink,)).drain_once())
+        assert result["example"].synced == (0 if old_sync else 1)
+        assert store.sync_status("example") == {"pending": 0, "synced": 1, "failed": 0}
+    assert fetch(path, "PRAGMA user_version") == [(3,)]
+    assert fetch(path, "SELECT outcome FROM sync_log") == [("synced",)]
 
 
 def test_core_does_not_import_adapter_at_import_or_config_validation(tmp_path):
