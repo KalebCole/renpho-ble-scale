@@ -85,7 +85,7 @@ def test_v1_store_migrates_with_existing_readings(tmp_path):
         assert result["example"].synced == 1
         assert sink.pushes[0].value == EXAMPLE_WEIGHT
         assert store.count() == 1
-    assert fetch(path, "PRAGMA user_version") == [(4,)]
+    assert fetch(path, "PRAGMA user_version") == [(5,)]
 
 
 @pytest.mark.parametrize(
@@ -173,7 +173,7 @@ def test_v2_stores_upgrade_preserving_checkpoints_and_delivery(
         result = asyncio.run(SyncWorker(store, (sink,)).drain_once())
         assert result["example"].synced == (0 if old_sync and not shifted else 1)
         assert store.sync_status("example") == {"pending": 0, "synced": 1, "failed": 0}
-    assert fetch(path, "PRAGMA user_version") == [(4,)]
+    assert fetch(path, "PRAGMA user_version") == [(5,)]
     assert fetch(path, "SELECT outcome FROM sync_log") == [("synced",)] * (
         2 if shifted else 1
     )

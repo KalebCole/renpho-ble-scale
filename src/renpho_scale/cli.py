@@ -107,7 +107,16 @@ def _parser() -> Parser:
             )
         if name == "daemon":
             actions = sub.add_subparsers(dest="daemon_command", required=True)
-            for action in ("run", "import", "backfill", "sync", "sinks", "retry"):
+            for action in (
+                "run",
+                "import",
+                "backfill",
+                "sync",
+                "sinks",
+                "retry",
+                "status",
+                "export",
+            ):
                 command = actions.add_parser(action, allow_abbrev=False)
                 command.add_argument("--config", type=Path, metavar="FILE")
                 command.add_argument(
@@ -125,9 +134,21 @@ def _parser() -> Parser:
                         action="store_true",
                         help="drain due rows once (the default)",
                     )
+                if action == "export":
+                    command.add_argument(
+                        "--once",
+                        action="store_true",
+                        help="append available readings once (the default)",
+                    )
                 if action == "retry":
                     command.add_argument("--sink", required=True, metavar="NAME")
                     command.add_argument("--day", metavar="YYYY-MM-DD")
+                if action == "status":
+                    command.add_argument(
+                        "--health",
+                        action="store_true",
+                        help="also check configured sink health",
+                    )
     return parser
 
 

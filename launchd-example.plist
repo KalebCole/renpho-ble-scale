@@ -32,7 +32,7 @@
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>HOME</key>
-        <string>/Users/kalebcole</string>
+        <string>/path/to/home</string>
         <key>RENPHO_SCALE_MAC</key>
         <string>YOUR_SCALE_UUID_HERE</string>
     </dict>

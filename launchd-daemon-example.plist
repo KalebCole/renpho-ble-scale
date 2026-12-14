@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.renpho-scale-daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/path/to/venv/bin/renpho-scale</string>
+        <string>daemon</string>
+        <string>run</string>
+        <string>--config</string>
+        <string>/path/to/config.toml</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>/path/to/logs/renpho-scale-daemon.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/path/to/logs/renpho-scale-daemon.stderr.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>

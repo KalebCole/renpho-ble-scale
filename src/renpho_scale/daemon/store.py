@@ -84,6 +84,18 @@ MIGRATIONS = (
         """,
     ),
     (SYNC_PAYLOAD_MIGRATION,),
+    (
+        """
+        CREATE TABLE jsonl_export_state (
+            path TEXT PRIMARY KEY,
+            inode INTEGER NOT NULL,
+            device INTEGER NOT NULL,
+            byte_offset INTEGER NOT NULL,
+            last_reading_id INTEGER NOT NULL,
+            pending_reading_id INTEGER REFERENCES readings(id)
+        )
+        """,
+    ),
 )
 
 
@@ -127,6 +139,15 @@ class ImportState:
     byte_offset: int
     size: int
     prefix_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class ExportState:
+    inode: int
+    device: int
+    byte_offset: int
+    last_reading_id: int = 0
+    pending_reading_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +211,8 @@ class Store:
         self._db.row_factory = sqlite3.Row
         try:
             self._db.execute("PRAGMA journal_mode=WAL")
+            # A committed export intent must survive before its file append.
+            self._db.execute("PRAGMA synchronous=FULL")
             self._migrate()
         except BaseException:
             self._db.close()
@@ -227,6 +250,17 @@ class Store:
                 self._db.execute(IMPORT_PREFIX_MIGRATION)
                 self._db.execute("PRAGMA user_version=3")
                 version = 3
+            if (
+                version == 4
+                and self._db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'jsonl_export_state'"
+                ).fetchone()
+            ):
+                # The earlier ops branch used version 4 for the exporter.
+                # Preserve its checkpoints and add only the missing payload field.
+                self._db.execute(SYNC_PAYLOAD_MIGRATION)
+                self._db.execute("PRAGMA user_version=5")
+                version = 5
             for index in range(version, len(MIGRATIONS)):
                 for statement in MIGRATIONS[index]:
                     self._db.execute(statement)
@@ -348,6 +382,47 @@ class Store:
 
     def count(self) -> int:
         return self._db.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
+
+    def next_export_reading(self, after: int) -> sqlite3.Row | None:
+        return self._db.execute(
+            """
+            SELECT id, measured_at_utc, weight_kg, impedance_ohm
+            FROM readings WHERE id > ? AND origin != 'import'
+            ORDER BY id LIMIT 1
+            """,
+            (after,),
+        ).fetchone()
+
+    def export_state(self, path: Path) -> ExportState | None:
+        row = self._db.execute(
+            """
+            SELECT inode, device, byte_offset, last_reading_id, pending_reading_id
+            FROM jsonl_export_state WHERE path = ?
+            """,
+            (str(path),),
+        ).fetchone()
+        return ExportState(*row) if row is not None else None
+
+    def save_export_state(self, path: Path, state: ExportState) -> None:
+        self._db.execute(
+            """
+            INSERT INTO jsonl_export_state (
+                path, inode, device, byte_offset, last_reading_id, pending_reading_id
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                inode = excluded.inode, device = excluded.device,
+                byte_offset = excluded.byte_offset, last_reading_id = excluded.last_reading_id,
+                pending_reading_id = excluded.pending_reading_id
+            """,
+            (
+                str(path),
+                state.inode,
+                state.device,
+                state.byte_offset,
+                state.last_reading_id,
+                state.pending_reading_id,
+            ),
+        )
 
     def prepare_sync(self, sinks: dict[str, int], now: datetime) -> None:
         """Enable enqueue-on-insert and seed each sink's recent local days."""
