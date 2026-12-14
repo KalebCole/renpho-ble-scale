@@ -8,9 +8,11 @@ import sys
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict
 from importlib.metadata import version
+from pathlib import Path
 
 from . import ScaleError, discover, history, measure, watch, watch_devices
 from .capture import record_capture
+from .daemon import command as daemon_command
 from .model import Measurement
 from .protocol import NOTIFY_UUID, SERVICE_UUID, WRITE_UUID, FrameError, decode
 from .proximity import DEFAULT_PATH_LOSS_EXPONENT, DEFAULT_TX_POWER
@@ -27,6 +29,7 @@ OPERATIONS = {
     "history": "history",
     "decode": "decode",
     "spec": "spec",
+    "daemon": "daemon",
 }
 SPEC_URL = "https://github.com/KalebCole/renpho-ble-scale/blob/main/docs/PROTOCOL.md"
 
@@ -102,6 +105,20 @@ def _parser() -> Parser:
             sub.add_argument(
                 "hex", help="one frame as contiguous or space-separated hex"
             )
+        if name == "daemon":
+            actions = sub.add_subparsers(dest="daemon_command", required=True)
+            for action in ("run", "import", "backfill"):
+                command = actions.add_parser(action, allow_abbrev=False)
+                command.add_argument("--config", type=Path, metavar="FILE")
+                command.add_argument(
+                    "--json", action="store_true", help="emit JSON (the default)"
+                )
+                if action == "import":
+                    command.add_argument("path", nargs="?", type=Path, metavar="PATH")
+                if action == "backfill":
+                    command.add_argument(
+                        "--timeout", type=float, default=60, metavar="SECONDS"
+                    )
     return parser
 
 
@@ -257,6 +274,9 @@ def main(argv: list[str] | None = None) -> int:
             result = {"version": version("renpho-scale")}
         elif operation == "spec":
             result = _spec()
+        elif operation == "daemon":
+            operation = f"daemon.{args.daemon_command}"
+            result = asyncio.run(daemon_command.execute(args))
         elif operation == "decode":
             try:
                 result = decode(bytes.fromhex(args.hex))

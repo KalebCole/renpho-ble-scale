@@ -247,10 +247,49 @@ The scale advertises briefly when someone steps on. The client matches it by nam
 
 Live weight on the wire is in hundredths of a kilogram, even in lb mode.
 
+## Daemon (preview)
+
+The daemon collects readings into a local SQLite database. It listens for live
+readings outside quiet hours and collects stored records from the same
+connection. It never acknowledges or clears records on the scale.
+
+```sh
+renpho-scale daemon run --config config-daemon-example.toml
+renpho-scale daemon import --config config-daemon-example.toml measurements.jsonl
+renpho-scale daemon backfill --config config-daemon-example.toml --timeout 60
+```
+
+See [the example config](config-daemon-example.toml) for the store path, time
+zone, Bluetooth unit, optional device selector, and import settings. Without
+`--config`, the daemon loads `~/.config/renpho-ble-daemon/config.toml` if it
+exists. The default store is
+`~/.local/share/renpho-ble-daemon/readings.sqlite`. A new store and its new
+directories use user-only permissions. Relative paths in the config are
+relative to the config file.
+
+Quiet hours default to 05:00 to 10:00 in `America/Los_Angeles`. They can span
+midnight or be disabled. During quiet hours Bluetooth is paused, including
+one-shot backfill. If an import path is configured, the daemon reads the file
+on entry, at the configured interval, and once at the end of quiet hours.
+`daemon import` can run at any time and uses the configured path if no path is
+given. A JSONL measurements file has one object per line, with an offset-aware
+ISO 8601 `timestamp`, numeric `weight`, and optional integer `impedance`.
+The importer reads complete lines only, resumes at the last consumed byte,
+and leaves the input file unchanged.
+
+The store keeps kilograms, UTC timestamps, and dates in the configured time
+zone. A day's counted reading is its earliest one. Live readings deduplicate
+by device, weight in hundredths of a kilogram, and rounded UTC minute.
+History and import skip nearby readings across all sources when weight is
+within 0.05 kg and impedance matches or is absent. The time tolerance is
+configurable and defaults to ten minutes. History timestamps are estimates.
+The daemon commands report counts only. Stop `daemon run` with Ctrl+C or
+SIGTERM. There is no sync in this preview.
+
 ## Safety and privacy
 
 - **Read only.** The package sends only the start command. It never sends the stored record acknowledgment or any deletion, profile or configuration command, so `history` leaves the scale as it found it.
-- **No body composition, no saving.** It does not calculate body composition and it does not save readings anywhere. Impedance is passed through as a raw ohm value when the scale reports one.
+- **Local storage is opt-in.** The daemon saves readings locally, and `capture` saves wire frames to the chosen file. No command calculates body composition. Impedance is passed through as a raw ohm value when the scale reports one.
 - **Readings are personal data.** Weight and impedance are health-related. Treat command output and `history` results accordingly, and keep them out of shared logs.
 - **No hardware identifiers in output.** Devices appear as opaque IDs. Native Bluetooth addresses and peripheral identifiers are never printed.
 - **Capture is redacted but not anonymous.** `capture` omits the device selector, address, peripheral identifier, opaque ID and advertisement data. Raw payloads can still contain weight and impedance. The file is created with user-only permissions, an existing file is never overwritten, and the CLI prints only counts and the reading source. Keep captures outside the repository and share them only through a private channel.
