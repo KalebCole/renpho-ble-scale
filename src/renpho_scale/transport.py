@@ -5,7 +5,12 @@ import hashlib
 import platform
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    aclosing,
+    asynccontextmanager,
+)
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -35,6 +40,10 @@ class Transport(Protocol):
         self, timeout: float, *, selector: str | None = None, first: bool = False
     ) -> list[Target]: ...
 
+    def advertisements(
+        self, timeout: float, *, selector: str | None = None
+    ) -> AsyncIterator[Target]: ...
+
     def notifications(
         self, target: Target, *, unit: Unit, trace: WireObserver | None = None
     ) -> AbstractAsyncContextManager[AsyncIterator[bytes]]: ...
@@ -63,10 +72,13 @@ def _identify(device, advertisement, selector: str | None) -> Target | None:
         return None
     # Return model labels rather than arbitrary strings from the advertisements.
     label = "R-A009" if "r-a009" in folded else ("ES-26BB-B" if name else "Renpho 1A10")
-    return Target(Device(opaque_id, label), device)
+    rssi = advertisement.rssi
+    return Target(
+        Device(opaque_id, label, rssi_dbm=None if rssi == 127 else rssi), device
+    )
 
 
-def _scanner(callback=None):
+def _scanner(callback=None, *, repeated: bool = False):
     if sys.platform not in ("darwin", "linux"):
         raise ScaleError(
             "bluetooth_unavailable", "This transport requires macOS or Linux."
@@ -80,7 +92,12 @@ def _scanner(callback=None):
         and version[:2] in (["12", "0"], ["12", "1"], ["12", "2"])
         else None
     )
-    return BleakScanner(callback, service_uuids=services)
+    bluez = (
+        {"filters": {"DuplicateData": True}}
+        if repeated and sys.platform == "linux"
+        else {}
+    )
+    return BleakScanner(callback, service_uuids=services, bluez=bluez)
 
 
 def _bluetooth_error() -> ScaleError:
@@ -127,28 +144,42 @@ class BleakTransport:
         self, timeout: float, *, selector: str | None = None, first: bool = False
     ) -> list[Target]:
         found: dict[str, Target] = {}
-        ready = asyncio.Event()
+        async with aclosing(self.advertisements(timeout, selector=selector)) as stream:
+            async for target in stream:
+                if first:
+                    return [target]
+                found[target.device.id] = target
+        return sorted(found.values(), key=lambda target: target.device.id)
+
+    async def advertisements(
+        self, timeout: float, *, selector: str | None = None
+    ) -> AsyncIterator[Target]:
+        pending: asyncio.Queue[Target] = asyncio.Queue(maxsize=256)
 
         def detection(device, advertisement):
-            if first and ready.is_set():
-                return
             target = _identify(device, advertisement, selector)
             if target:
-                found[target.device.id] = target
-                ready.set()
+                if pending.full():
+                    pending.get_nowait()
+                pending.put_nowait(target)
 
         try:
-            async with _scanner(detection):
-                if first:
+            async with AsyncExitStack() as stack:
+                async with asyncio.timeout(5):
+                    await stack.enter_async_context(_scanner(detection, repeated=True))
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout
+                while loop.time() < deadline:
                     try:
-                        await asyncio.wait_for(ready.wait(), timeout)
+                        async with asyncio.timeout_at(deadline):
+                            target = await pending.get()
                     except TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(timeout)
+                        break
+                    yield target
+        except ScaleError:
+            raise
         except Exception:  # noqa: BLE001
             raise _bluetooth_error() from None
-        return sorted(found.values(), key=lambda target: target.device.id)
 
     @asynccontextmanager
     async def notifications(

@@ -58,8 +58,8 @@ def test_json_errors(args, operation, code, capsys):
 def test_device_alias_and_measure_unit(monkeypatch, capsys):
     device = Device("scale-synthetic", "R-A009")
 
-    async def discover(timeout, *, device):
-        assert (timeout, device) == (2, "R-A009")
+    async def discover(timeout, *, device, tx_power, path_loss_exponent):
+        assert (timeout, device, tx_power, path_loss_exponent) == (2, "R-A009", -59, 2)
         return [Device("scale-synthetic", "R-A009")]
 
     async def measure(timeout, *, device, unit, on_frame):
@@ -74,7 +74,15 @@ def test_device_alias_and_measure_unit(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {
         "ok": True,
         "operation": "devices",
-        "result": [{"id": device.id, "name": device.name}],
+        "result": [
+            {
+                "id": device.id,
+                "name": device.name,
+                "rssi_dbm": None,
+                "distance_m_estimate": None,
+                "proximity": None,
+            }
+        ],
     }
     assert cli.main(["measure", "--device", device.id, "--unit", "lb"]) == 0
     assert json.loads(capsys.readouterr().out)["result"] == {
@@ -170,3 +178,57 @@ def test_watch_raw_keeps_frames_separate_from_readings(monkeypatch, capsys):
     assert frames[0]["event"] == frames[2]["event"] == "frame"
     assert frames[2]["session"] == 2
     assert frames[1]["source"] == "extended"
+
+
+def test_devices_watch_streams_samples_with_calibration(monkeypatch, capsys):
+    async def watch_devices(timeout, *, device, tx_power, path_loss_exponent):
+        assert (timeout, device, tx_power, path_loss_exponent) == (15, "R-A009", -65, 3)
+        yield Device("synthetic", "R-A009", -65, 1.0, "near")
+        yield Device("synthetic", "R-A009", -95, 10.0, "far")
+
+    monkeypatch.setattr(cli, "watch_devices", watch_devices)
+    assert (
+        cli.main(
+            [
+                "discover",
+                "--watch",
+                "--timeout",
+                "15",
+                "--tx-power",
+                "-65",
+                "--path-loss-exponent",
+                "3",
+                "--device",
+                "R-A009",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [event["operation"] for event in events] == ["devices", "devices"]
+    assert [event["result"]["distance_m_estimate"] for event in events] == [1, 10]
+    assert [event["result"]["rssi_dbm"] for event in events] == [-65, -95]
+
+
+def test_history_returns_json_list_with_absolute_timestamps(monkeypatch, capsys):
+    async def history(timeout, *, device, unit):
+        assert (timeout, device, unit) == (60, "R-A009", "kg")
+        return [
+            Measurement(
+                Device("synthetic", "R-A009"),
+                33.44,
+                503,
+                datetime(2030, 1, 1, tzinfo=UTC),
+                "stored",
+            )
+        ]
+
+    monkeypatch.setattr(cli, "history", history)
+    assert cli.main(["history", "--device", "R-A009", "--unit", "kg"]) == 0
+    value = json.loads(capsys.readouterr().out)
+    assert value["ok"] and value["operation"] == "history"
+    [record] = value["result"]
+    assert record["source"] == "stored"
+    assert record["weight"] == 33.44
+    assert record["measured_at"] == "2030-01-01T00:00:00+00:00"

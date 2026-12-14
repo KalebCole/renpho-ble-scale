@@ -5,15 +5,12 @@ ESCS20M protocol. It describes the commands and notifications known to the
 standalone listener, the local production adapter and the matching public
 handlers. It is not a map of every firmware opcode.
 
-**Verified from capture** means present in the retained R-A009 advertisement
-records, measurement export, or operational log, as stated. **Inferred** means
-the byte layout or meaning comes from source code or related firmware, and the
-retained R-A009 files cannot confirm it. The measurement export contains
-processed readings, including weight and nonzero resistance, rather than raw
-GATT bytes. The operational log shows the service being used and notification
-subscription, with no saved notification or write hex. That evidence cannot
-verify a checksum, field offset, phase bit, or the packet that produced an
-individual reading. All worked frames and test fixtures use synthetic data.
+**Verified on hardware (Dec 2026)** means observed on an R-A009 over macOS
+CoreBluetooth on Dec 13, 2026. **Verified from capture** refers to the earlier
+retained advertisement, processed measurement, or GATT log records. **Inferred**
+means the field or interpretation still relies on code or related hardware.
+The live test used personal data; the observations below omit it and all
+fixture weights, impedance values, and timeline examples are synthetic.
 
 ## Advertisement and GATT
 
@@ -43,11 +40,11 @@ between the calculated checksum and the trailing byte.
 
 | Offset | Size | Meaning | Endianness and scaling | Evidence |
 | --- | --- | --- | --- | --- |
-| 0 | 2 | Fixed preamble `55 AA`. | Literal bytes. | Inferred |
-| 2 | 1 | Command or notification opcode. | Byte. | Inferred |
-| 3 | 2 | Payload length `N`. | BE uint16, number of bytes, excluding envelope and checksum. | Inferred. Basic opcodes in the sources all have zero at offset 3. |
-| 5 | `N` | Payload described below. | Depends on opcode. | Inferred |
-| `5+N` | 1 | Additive checksum. | Sum the bytes from offset 0 through `4+N`, then mask with `0xFF`. | Inferred |
+| 0 | 2 | Fixed preamble `55 AA`. | Literal bytes. | Verified on hardware (Dec 2026) |
+| 2 | 1 | Command or notification opcode. | Byte. | Verified on hardware (Dec 2026) for the opcodes noted below. |
+| 3 | 2 | Payload length `N`. | BE uint16, number of bytes, excluding envelope and checksum. | Length verified on hardware (Dec 2026) for short frames. A nonzero high byte remains inferred. |
+| 5 | `N` | Payload described below. | Depends on opcode. | See individual fields. |
+| `5+N` | 1 | Additive checksum. | Sum the bytes from offset 0 through `4+N`, then mask with `0xFF`. | Verified on hardware (Dec 2026); all observed checksums matched. |
 
 The original listener treats offset 3 as a subcommand and offset 4 as an 8-bit
 length. The production adapter and the openScale basic handler read the pair
@@ -65,7 +62,7 @@ These offsets include the five-byte header.
 
 | Opcode, payload length | Offset | Size | Meaning | Endianness and scaling | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| `0x90`, 4, start | 5 | 1 | Display-unit selector. `01` for kg in the legacy listener and public handler, `02` for lb in the local production adapter. | Enum; notification weight remains in 0.01 kg. | Inferred |
+| `0x90`, 4, start | 5 | 1 | Start or resume reporting. Display selector `02` corresponds to lb; `01` is the candidate kg selector. | Enum; notification weight is still in 0.01 kg with the lb selector. | Start and `02` verified on hardware (Dec 2026): the display stayed in lb and status reported `02`. A physical change of units, `01`, and persistence are inferred. |
 | `0x90` | 6 | 1 | `00`, purpose unknown. | Literal. | Inferred |
 | `0x90` | 7 | 1 | `00` for the basic session. A sibling BIA flow uses `01`; do not send it to the target. | Enum; persistence/effect of other modes unknown on R-A009. | Inferred |
 | `0x90` | 8 | 1 | `00`, purpose unknown. | Literal. | Inferred |
@@ -73,10 +70,10 @@ These offsets include the five-byte header.
 
 The package sends only `0x90`, including on resends. `--unit lb` (the default)
 uses the production adapter's frame `55 AA 90 00 04 02 00 00 00 95`.
-`--unit kg` uses `55 AA 90 00 04 01 00 00 00 94`. The effect on the physical
-display and the claim that wire weight stays in kg under both selectors are
-inferred. The package never acknowledges offline records or sends profile,
-history or configuration commands.
+`--unit kg` uses `55 AA 90 00 04 01 00 00 00 94`, which was not tested on
+this device. The package never acknowledges offline records or sends
+profile, history or configuration commands. The `history` command uses
+the same start writes as a reading session and listens for stored records.
 
 ## Scale notifications
 
@@ -86,18 +83,18 @@ payloads as hex and does not infer a measurement from them.
 
 | Opcode, payload length | Offset | Size | Meaning | Endianness and scaling | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| `0x10`, at least 1, callback | 5 | 1 | Raw callback value. The basic handler interprets `01` as success; the sibling handler interprets `00` as BIA mode and `01` as weight-only mode. Treat it as informational. | Byte. | Inferred; semantics unresolved on R-A009. |
-| `0x11`, 1 to 5 known, status | 5 | 1 | `01` on or measuring; `00` ending or powering off. | Enum. | Inferred |
-| `0x11`, if present | 6 | 1 | Display unit, likely `01` kg, `02` lb. Other values unknown. | Enum. | Inferred |
+| `0x10`, at least 1, callback | 5 | 1 | Value `01` acknowledged each start. The client treats this as informational. | Byte. | Start acknowledgment verified on hardware (Dec 2026); other values and behavior for other requests remain inferred. |
+| `0x11`, 1 to 5 known, status | 5 | 1 | Power/session state. `01` on or measuring; `00` ending or powering off. | Enum. | Active power/status field verified on hardware (Dec 2026); shutdown value `00` remains inferred. |
+| `0x11`, if present | 6 | 1 | Display unit. `02` for lb, likely `01` for kg. | Enum. | Offset and `02` verified on hardware (Dec 2026); `01` and other values remain inferred or unknown. |
 | `0x11`, if present | 7 | 1 | Unknown status byte. The original listener labels this precision without corroboration. | Byte, unscaled. | Inferred; meaning unknown. |
-| `0x11`, if present | 8 | 1 | Count of stored records. | Byte, records. | Inferred |
+| `0x11`, if present | 8 | 1 | Count of stored records. | Byte, records. | Verified on hardware (Dec 2026); the count matched the records received. |
 | `0x11`, if present | 9 | 1 | Unknown flag. There is no evidence it is a battery percentage. | Byte, unscaled. | Inferred; meaning unknown. |
-| `0x14`, at least 7, weight | 5 | 1 | `00` or `10` settling, `01` or `11` final lock. The client follows the production adapter: a low nibble of `1` signals final; other positive weight frames can contribute to settling. | Byte; meaning of the high nibble and other codes unknown. | Inferred |
-| `0x14` | 6 | 4 | Weight. | BE uint32, divide by 100 for kg. | Inferred |
-| `0x14` | 10 | 2 | Impedance reading, if available. | BE uint16, likely ohms; zero is reported as absent. | Layout inferred; nonzero resistance exists in processed measurements. |
-| `0x15`, at least 10, stored | 5 | 4 | Historical weight. | BE uint32, divide by 100 for kg. | Inferred |
-| `0x15` | 9 | 2 | Historical impedance. | BE uint16 in ohms; zero is reported as absent. | Inferred |
-| `0x15` | 11 | 4 | Age of the stored record when reported. | BE uint32, seconds before receipt. | Inferred |
+| `0x14`, at least 7, weight | 5 | 1 | `00` or `10` settling, `01` or `11` final lock. The client follows the production adapter: a low nibble of `1` signals final; other positive weight frames can contribute to settling. | Byte; meaning of the high nibble and other codes unknown. | `00` settling and `01` lock verified on hardware (Dec 2026). Other codes and the general low-nibble rule remain inferred. |
+| `0x14` | 6 | 4 | Weight. | BE uint32, divide by 100 for kg. | Verified on hardware (Dec 2026); conversion matched the lb display. |
+| `0x14` | 10 | 2 | Impedance reading, if available. | BE uint16 in ohms; the client maps zero to absent. | Offset, encoding and nonzero readings verified on hardware (Dec 2026). Zero behavior remains a client convention. |
+| `0x15`, at least 10, stored | 5 | 4 | Historical weight. | BE uint32, divide by 100 for kg. | Verified on hardware (Dec 2026): decoded values were plausible. |
+| `0x15` | 9 | 2 | Historical impedance. | BE uint16 in ohms; zero is reported as absent. | Verified on hardware (Dec 2026): decoded values were plausible. |
+| `0x15` | 11 | 4 | Age of the stored record when reported. | BE uint32, seconds before receipt. | Verified on hardware (Dec 2026): decoded values were plausible. Absolute ages were not independently checked. |
 | `0x18`, at least 9, extended | 5 | 3 | Opaque prefix, interpretation unknown. | Bytes. | Inferred from local adapter. |
 | `0x18` | 8 | 4 | Candidate weight. | BE uint32, divide by 100 for kg. | Inferred from local adapter; sibling offsets differ. |
 | `0x18` | 12 | 2 | Candidate impedance. | BE uint16 in ohms; zero is reported as absent. | Inferred from local adapter; additional bytes may carry a second resistance in a sibling flow. |
@@ -172,8 +169,26 @@ would have returned a reading. This preserves late impedance or shutdown
 frames and original checksums, and allows comparing the exact start bytes
 with the unit shown on the display. The capture has elapsed timestamps and
 omits device identifiers and advertisements. Payloads may still contain
-personal readings, so share captures privately. No live trace has yet been
-used to verify the notification offsets or display unit interpretation.
+personal readings, so share captures privately.
+
+## Verified session timeline
+
+On Dec 13, 2026, the lb session passed on R-A009 with macOS CoreBluetooth.
+Settling reports arrived about every 250 ms, and stored records about once
+per second interleaved with live data. The capture resent start about every
+five seconds and received an acknowledgment each time. `measure` returned a
+`live_lock` with its raw notification list. The event order and timing below
+illustrate the observed pattern; timestamps and reading values are synthetic.
+
+| Relative ms (illustrative) | Direction | Event |
+| --- | --- | --- |
+| 0 | Host to scale | Start `0x90` with lb selector. |
+| 45 | Scale to host | `0x10` acknowledges start; `0x11` reports lb and a stored count. |
+| 250, 500, 750 | Scale to host | `0x14` settling with status `00`. |
+| 1,000 | Scale to host | First `0x15` stored record, e.g. 41.20 kg at age 7,200 s. |
+| 2,250 | Scale to host | `0x14` lock with status `01`, e.g. 42.00 kg and 520 ohms. |
+| 5,000 | Host to scale | Capture still open; resend `0x90`. |
+| 5,045 | Scale to host | `0x10` acknowledges resend; stored reports can continue. |
 
 ## Source trail
 

@@ -9,6 +9,9 @@ from typing import Literal
 class Device:
     id: str
     name: str
+    rssi_dbm: int | None = None
+    distance_m_estimate: float | None = None
+    proximity: Literal["immediate", "near", "far"] | None = None
 
 
 @dataclass(frozen=True, slots=True)

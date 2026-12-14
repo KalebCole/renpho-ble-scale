@@ -5,7 +5,7 @@ import bleak
 import pytest
 from conftest import FRAMES
 
-from renpho_scale import Device, ScaleError, measure
+from renpho_scale import Device, ScaleError, history, measure
 from renpho_scale.protocol import NOTIFY_UUID, SERVICE_UUID, WRITE_UUID
 from renpho_scale.transport import BleakTransport, Target, _identify
 
@@ -24,12 +24,13 @@ from renpho_scale.transport import BleakTransport, Target, _identify
 )
 def test_advertisement_filter_and_privacy(name, services, selector, label):
     device = SimpleNamespace(name=None, address="native-hidden")
-    advertisement = SimpleNamespace(local_name=name, service_uuids=services)
+    advertisement = SimpleNamespace(local_name=name, service_uuids=services, rssi=-61)
     result = _identify(device, advertisement, selector)
     if label is None:
         assert result is None
     else:
         assert result.device.name == label
+        assert result.device.rssi_dbm == -61
         assert result.device.id.startswith("scale-")
         assert "native-hidden" not in repr(result)
         assert _identify(device, advertisement, result.device.id) == result
@@ -42,8 +43,9 @@ def test_advertisement_filter_and_privacy(name, services, selector, label):
         (["write"], True, "kg", "start_kg"),
     ],
 )
+@pytest.mark.parametrize("operation", ["measure", "history"])
 def test_bleak_transport_only_sends_start_and_resends(
-    monkeypatch, properties, response, unit, start
+    monkeypatch, properties, response, unit, start, operation
 ):
     from renpho_scale import transport as module
 
@@ -83,7 +85,11 @@ def test_bleak_transport_only_sends_start_and_resends(
             calls.append((data, response))
             self.writes += 1
             if self.writes == 1:
+                if operation == "history":
+                    self.listener(notify, bytearray(FRAMES["history_status"]))
                 self.listener(notify, bytearray(FRAMES["stored"]))
+            elif operation == "history":
+                self.listener(notify, bytearray(FRAMES["stored_recent"]))
             else:
                 self.listener(notify, bytearray(FRAMES["locked_alt"]))
                 self.listener(notify, bytearray(b"after-lock"))
@@ -99,11 +105,17 @@ def test_bleak_transport_only_sends_start_and_resends(
     monkeypatch.setattr(bleak, "BleakClient", Client)
     monkeypatch.setattr(module, "START_INTERVAL", 0.01)
     frames = []
-    reading = asyncio.run(
-        measure(timeout=1, unit=unit, transport=Transport(), on_frame=frames.append)
-    )
+    if operation == "history":
+        records = asyncio.run(history(timeout=1, unit=unit, transport=Transport()))
+        assert len(records) == 2
+    else:
+        reading = asyncio.run(
+            measure(timeout=1, unit=unit, transport=Transport(), on_frame=frames.append)
+        )
     expected = (FRAMES[start], response)
     assert calls == ["connect", "subscribe", expected, expected, "disconnect"]
+    if operation == "history":
+        return
     assert reading.weight_kg == 35.94
     assert [(event.direction, event.hex) for event in frames] == [
         ("tx", FRAMES[start].hex()),
@@ -128,3 +140,31 @@ def test_doctor_translates_backend_errors(monkeypatch):
         asyncio.run(transport.doctor())
     assert error.value.code == "bluetooth_unavailable"
     assert "private diagnostic" not in str(error.value)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_bleak_scan_keeps_first_match_or_latest_rssi_sample(monkeypatch, first):
+    from contextlib import asynccontextmanager
+
+    from renpho_scale import transport
+
+    closed = []
+
+    @asynccontextmanager
+    async def scanner(callback, *, repeated):
+        assert repeated is True
+        device = SimpleNamespace(name=None, address="synthetic-native")
+        for rssi in (-60, -74):
+            callback(
+                device,
+                SimpleNamespace(local_name="R-A009", service_uuids=[], rssi=rssi),
+            )
+        try:
+            yield
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(transport, "_scanner", scanner)
+    [target] = asyncio.run(BleakTransport().scan(0.01, first=first))
+    assert target.device.rssi_dbm == (-60 if first else -74)
+    assert closed == [True]

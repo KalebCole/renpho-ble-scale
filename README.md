@@ -5,6 +5,11 @@ macOS or Linux. The CLI emits JSON by default, the Python API is async, and
 `decode` works offline. See the [55 AA protocol spec](docs/PROTOCOL.md) for wire
 layouts, the handshake, and what still needs a hardware capture.
 
+The R-A009 live test passed on Dec 13, 2026, using macOS CoreBluetooth.
+It confirmed the lb start selector, live and stored packet layouts,
+checksums, periodic start acknowledgments and a `live_lock` result.
+See the [verified session timeline](docs/PROTOCOL.md#verified-session-timeline).
+
 Requires Python 3.11 or later. Install from this repository:
 
 ```sh
@@ -20,8 +25,10 @@ locks.
 ```sh
 renpho-scale doctor --json
 renpho-scale devices --timeout 15 --json
+renpho-scale devices --watch --timeout 30 --json
 renpho-scale measure --timeout 60 --unit lb --json
 renpho-scale watch --timeout 120 --json
+renpho-scale history --timeout 60 --json
 renpho-scale decode '55 AA 90 00 04 01 00 00 00 94' --json
 ```
 
@@ -29,14 +36,15 @@ renpho-scale decode '55 AA 90 00 04 01 00 00 00 94' --json
 | --- | --- |
 | `version` or `--version` | Installed package version. |
 | `doctor` | Checks whether the default Bluetooth adapter can start a scan. Reports the backend, adapter, Linux controller names if available, and a permissions hint. |
-| `devices` or `discover` | List matching advertisers, with opaque IDs. `--timeout` defaults to 10 seconds. An empty list means no match. |
+| `devices` or `discover` | List matching advertisers with opaque IDs, RSSI and approximate distance. The default scan takes 10 seconds. Add `--watch` to stream observations until a deadline or signal. |
 | `measure` | Return one reading. `--timeout` defaults to 60 seconds for discovery and measurement. Accepts `--unit kg\|lb` and `--raw`. |
 | `watch` | Stream readings as JSON lines. Optional `--timeout` in seconds ends the entire stream; otherwise runs until SIGTERM or Ctrl-C. Accepts `--unit kg\|lb` and `--raw`. |
+| `history` | Read stored measurements, oldest first, without clearing the scale. Defaults to a 60-second overall timeout. Accepts `--unit kg\|lb`. |
 | `capture --output FILE` | Record one GATT session to a new JSONL file through disconnect or deadline, even after a reading. Defaults to a 60-second overall timeout. Accepts `--unit kg\|lb`. |
 | `decode HEX` | Decode a single checksummed frame. Hex may be contiguous or quoted with spaces. |
 | `spec` | Protocol summary, GATT UUIDs, and full spec link. |
 
-For `devices`, `measure`, `watch` and `capture`, `--device` overrides
+For `devices`, `measure`, `watch`, `history` and `capture`, `--device` overrides
 `RENPHO_SCALE_DEVICE`. Use an opaque ID from `devices`, an exact advertised
 name (case insensitive), or a native ID supplied locally. With neither
 override, session commands connect to the first matching advertisement;
@@ -60,17 +68,18 @@ disconnect, or timeout without a final reading. The UTC timestamp is when
 the client observed the reported reading (not when a stored weight was
 originally taken). Zero or unavailable impedance is `null`.
 
-The session commands default to lb. `--unit` sets the start handshake's
-inferred display selector and the output unit for `measure` and `watch`.
-The scale still sends weight in hundredths of a kilogram. The package does
+The session commands default to lb. `--unit` sets the display selector in
+the start handshake and the output unit for `measure`, `watch` and `history`.
+The lb handshake was verified on hardware; the kg selector remains inferred.
+Live weight on the wire is in hundredths of a kilogram, even in lb mode. The package does
 not calculate body composition or automatically save readings. Its only
 application write is the start command.
 
 The error envelope is
 `{"ok":false,"operation":"measure","error":{"code":"timeout","message":"…","hint":"…"}}`.
 Aliases use the canonical operation name. Invalid commands use `cli` when
-there is no known operation, and `--help` prints plain text. A normal `watch`
-shutdown or deadline returns 0 with no footer, even if no readings arrived.
+there is no known operation, and `--help` prints plain text. Normal shutdown or timeout of `watch` or `devices --watch` returns 0
+with no footer, even if no observations arrived.
 On failure a stream can end with an error envelope.
 
 | Exit | Error code | Meaning |
@@ -83,7 +92,34 @@ On failure a stream can end with an error envelope.
 | 6 | `session_failed`, `unsupported_gatt` | Connection, subscription or write failed; link closed before a usable reading; or expected GATT characteristics were missing |
 | 7 | `output_failed` | Capture file could not be created or written |
 | 9 | `internal` | Unexpected CLI error |
-| 130 | | Interrupted outside `watch` |
+| 130 | | Interrupted outside a watch command |
+
+### Signal strength and distance
+
+`devices` returns the latest advertisement sample per matching scale.
+`devices --watch` emits one JSON envelope per observation as the scale
+advertises and does not connect. With no `--timeout`, it waits for new
+advertisements until SIGTERM or Ctrl-C.
+
+Each result includes `rssi_dbm`, `distance_m_estimate`, and `proximity`.
+The log-distance estimate is `10 ** ((tx_power - rssi_dbm) / (10 * n))`
+meters, where `--tx-power` is reference RSSI at 1 meter (default `-59` dBm)
+and `--path-loss-exponent` sets `n` (default `2.0`). Buckets are
+`immediate` below 0.5 m, `near` from 0.5 m up to 3 m, and `far` from 3 m.
+Without a signal sample, these fields are `null`. Distance is a rough
+estimate: people, walls, orientation and interference can change RSSI
+without any change in distance.
+
+### Stored history
+
+Start `history` before stepping on to wake the scale. It collects valid
+`0x15` records until the scale's reported count is met, it disconnects, or
+the deadline expires. A short session can return a partial or empty list.
+Records are sorted oldest first, labeled `source: "stored"`, and
+deduplicated within the session. `measured_at` is the estimated UTC time
+when the scale took the reading, calculated by subtracting the reported
+age from the host's receive time. The command never sends the stored-record
+acknowledgment or any deletion command. History contains personal data.
 
 ### Raw frames and session capture
 
@@ -116,13 +152,15 @@ only through a private channel.
 import asyncio
 from contextlib import aclosing
 
-from renpho_scale import discover, measure, watch
+from renpho_scale import discover, history, measure, watch
 
 
 async def main():
     scales = await discover(timeout=10)
     reading = await measure(timeout=60, device=scales[0].id if scales else None)
     print(reading.weight_kg)
+    records = await history(timeout=60)
+    print(len(records))
     async with aclosing(watch(timeout=120)) as readings:
         async for reading in readings:
             print(reading.weight_lb)
@@ -132,7 +170,10 @@ asyncio.run(main())
 ```
 
 The API exposes `Device`, `Measurement`, `FrameEvent` and `ScaleError`.
-`measure()` and `watch()` accept a `unit` and an optional `on_frame` callback. For offline use,
+`discover()` and `watch_devices()` accept `tx_power` and
+`path_loss_exponent`; `watch_devices()` is an async iterator. `history()`
+returns a list of stored measurements. `measure()` and `watch()` accept a
+`unit` and an optional `on_frame` callback. For offline use,
 `renpho_scale.protocol` exposes `checksum`, `encode_frame`, `decode_frame`
 and `decode` without loading Bleak. The [fixtures](tests/fixtures/frames.json)
 contain synthetic weights and recomputed checksums.

@@ -249,3 +249,69 @@ def test_watch_traces_sessions_without_a_reading_and_deduped_sessions():
         (2, FRAMES["locked"].hex()),
         (3, FRAMES["locked_alt"].hex()),
     ]
+
+
+def test_history_reads_until_reported_count_and_estimates_utc_timestamps(monkeypatch):
+    from datetime import timedelta
+
+    from renpho_scale import api, history
+
+    observed_at = datetime(2030, 1, 1, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            assert tz is UTC
+            return observed_at
+
+    monkeypatch.setattr(api, "datetime", Clock)
+    names = ("history_status", "stored_recent", "stored_recent", "locked", "stored")
+    # The trailing blocker must not be consumed once the count is met.
+    transport = FakeTransport([*(FRAMES[name] for name in names), None])
+    records = asyncio.run(history(1, transport=transport))
+    assert [
+        (r.weight_kg, r.impedance_ohm, r.measured_at, r.source) for r in records
+    ] == [
+        (33.44, 503, observed_at - timedelta(seconds=66051), "stored"),
+        (33.44, 503, observed_at - timedelta(seconds=900), "stored"),
+    ]
+    assert transport.closed == 1
+
+
+def test_history_dedupes_retransmissions_with_refreshed_age():
+    from datetime import timedelta
+
+    from renpho_scale.stored import StoredRecords
+
+    at = datetime(2030, 1, 1, tzinfo=UTC)
+    records = StoredRecords(SCALE.device)
+    records.feed(FRAMES["stored_recent"], at)
+    records.feed(FRAMES["stored_refreshed"], at + timedelta(seconds=10.4))
+    records.feed(FRAMES["stored_recent"], at + timedelta(seconds=12))
+    assert len(records.records) == 1
+    assert records.records[0].measured_at == at - timedelta(seconds=900)
+
+
+@pytest.mark.parametrize("end", [None, "status_short"])
+def test_history_returns_partial_results_on_timeout_or_disconnect(end):
+    from renpho_scale import history
+
+    transport = FakeTransport(
+        [
+            FRAMES["history_status"],
+            b"invalid",
+            FRAMES["stored"],
+            FRAMES[end] if end else None,
+        ]
+    )
+    [record] = asyncio.run(history(0.03, transport=transport))
+    assert record.source == "stored"
+    assert transport.closed == 1
+
+
+def test_history_returns_empty_when_scale_reports_no_records():
+    from renpho_scale import history
+
+    transport = FakeTransport([FRAMES["empty_history_status"], None])
+    assert asyncio.run(history(1, transport=transport)) == []
+    assert transport.closed == 1

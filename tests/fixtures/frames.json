@@ -238,5 +238,51 @@
       "weight_kg": 9.99,
       "impedance_ohm": null
     }
+  },
+  {
+    "name": "history_status",
+    "hex": "55 aa 11 00 05 01 02 01 02 00 1b",
+    "decoded": {
+      "command": 17,
+      "payload_length": 5,
+      "checksum": 27,
+      "unparsed_hex": "",
+      "kind": "status",
+      "power": 1,
+      "display_unit": 2,
+      "status_byte_2": 1,
+      "stored_count": 2,
+      "status_byte_4": 0
+    }
+  },
+  {
+    "name": "empty_history_status",
+    "hex": "55 aa 11 00 05 01 02 01 00 00 19",
+    "decoded": {
+      "command": 17,
+      "payload_length": 5,
+      "checksum": 25,
+      "unparsed_hex": "",
+      "kind": "status",
+      "power": 1,
+      "display_unit": 2,
+      "status_byte_2": 1,
+      "stored_count": 0,
+      "status_byte_4": 0
+    }
+  },
+  {
+    "name": "stored_refreshed",
+    "hex": "55 aa 15 00 0a 00 00 0d 10 01 f7 00 00 03 8e c4",
+    "decoded": {
+      "command": 21,
+      "payload_length": 10,
+      "checksum": 196,
+      "unparsed_hex": "",
+      "kind": "stored",
+      "weight_kg": 33.44,
+      "impedance_ohm": 503,
+      "seconds_ago": 910
+    }
   }
 ]
