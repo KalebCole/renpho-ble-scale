@@ -33,6 +33,21 @@ ERRORS = {
         "Cannot write the capture file.",
         "Choose a new path in a writable directory.",
     ),
+    "daemon_import_failed": (
+        7,
+        "Cannot read the JSONL measurements file.",
+        "Check the configured input path and read permissions.",
+    ),
+    "daemon_store_failed": (
+        7,
+        "Cannot open or update the daemon store.",
+        "Check the store path, write permissions and schema version.",
+    ),
+    "quiet_window": (
+        2,
+        "Bluetooth is paused during the configured quiet window.",
+        "Run backfill outside quiet hours.",
+    ),
     "internal": (
         9,
         "An unexpected error occurred.",

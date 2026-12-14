@@ -11,8 +11,9 @@ SETTLING_RUN = 3
 
 
 class ReadingState:
-    def __init__(self, device: Device):
+    def __init__(self, device: Device, *, include_stored: bool = True):
         self.device = device
+        self.include_stored = include_stored
         self.last_weight = 0.0
         self.run = 0
         self.settled: Measurement | None = None
@@ -27,6 +28,8 @@ class ReadingState:
         if kind == "status" and frame["power"] == 0:
             return self.settled
         if kind not in ("live", "stored", "extended"):
+            return None
+        if kind == "stored" and not self.include_stored:
             return None
         weight = frame["weight_kg"]
         if not 0 < weight <= MAX_WEIGHT_KG:
