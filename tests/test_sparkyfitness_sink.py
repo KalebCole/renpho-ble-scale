@@ -28,7 +28,17 @@ NOW = datetime(2030, 1, 3, 1, 2, tzinfo=UTC)
 READING = DayReading(TODAY, "weight", 63.123, "kg", NOW, "stored", 17)
 ENV = "EXAMPLE_SYNC_CREDENTIAL"
 PROCESSED = {
-    "processed": [{"type": "weight", "date": TODAY.isoformat(), "value": 63.12}]
+    "processed": [
+        {
+            "type": "weight",
+            "status": "success",
+            "data": {
+                "id": "example-row",
+                "entry_date": TODAY.isoformat(),
+                "weight": "63.12",
+            },
+        }
+    ]
 }
 
 
@@ -150,7 +160,7 @@ def test_push_shape_has_weight_only_and_uses_local_day(endpoint, credential):
         (
             200,
             {"processed": [{"type": "weight", "date": "2030-01-01"}]},
-            SyncRetryable("invalid response"),
+            SyncRetryable("unexpected response"),
         ),
         (200, {"processed": [], "errors": {}}, SyncRetryable("invalid response")),
         (200, b"not-json", SyncRetryable("invalid response")),
@@ -171,6 +181,87 @@ def test_response_mapping(endpoint, credential, status, body, expected):
     reply = endpoint[1]
     reply.status, reply.response = status, body
     assert asyncio.run(_sink(endpoint).push(READING)) == expected
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"weight": "63.13", "entry_date": "2030-01-02"},
+        {"weight": 63.11, "entry_date": "2030-01-02T00:00:00.000Z"},
+        {"weight": "63.1200", "entry_date": "2030-01-02 12:00:00"},
+        {"weight": 63.12, "entry_date": "2030-01-03T00:30:00+02:00"},
+        {"id": "example-row"},
+    ],
+)
+def test_processed_weight_accepts_valid_driver_variations(endpoint, credential, row):
+    endpoint[1].response = {
+        "processed": [{"type": "weight", "status": "success", "data": row}]
+    }
+    assert asyncio.run(_sink(endpoint).push(READING)) == SyncOk()
+
+
+@pytest.mark.parametrize(
+    "processed",
+    [
+        {"type": "weight", "status": "success", "data": {}},
+        [None],
+        [{"type": "weight", "data": {"weight": "63.12"}}],
+        [{"type": "other", "status": "success", "data": {}}],
+        [{"type": "weight", "status": "failed", "data": {}}],
+        [{"type": "weight", "status": "success", "data": []}],
+        [{"type": "weight", "status": "success"}],
+        [{"type": "weight", "status": "success", "data": {}, "extra": True}],
+        PROCESSED["processed"] * 2,
+        [*PROCESSED["processed"], {"type": "other"}],
+    ],
+)
+def test_unexpected_processed_shape_is_not_acknowledged(
+    endpoint, credential, processed
+):
+    endpoint[1].response = {"processed": processed}
+    assert asyncio.run(_sink(endpoint).push(READING)) == SyncRetryable(
+        "unexpected response"
+    )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"weight": "63.1301"},
+        {"weight": 63.10},
+        {"weight": "not a number"},
+        {"weight": "NaN"},
+        {"weight": True},
+        {"weight": None},
+        {"entry_date": "2030-01-03"},
+        {"entry_date": "2030-01-03T00:00:00Z"},
+        {"entry_date": "2030-01-03 12:00:00-03:00"},
+        {"entry_date": "unknown"},
+    ],
+)
+def test_mismatched_processed_weight_or_day_is_not_acknowledged(
+    endpoint, credential, row, caplog
+):
+    endpoint[1].response = {
+        "processed": [
+            {
+                "type": "weight",
+                "status": "success",
+                "data": {**row, "private": credential},
+            }
+        ]
+    }
+    result = asyncio.run(_sink(endpoint).push(READING))
+    assert result == SyncRetryable("unexpected response")
+    assert credential not in repr(result)
+    assert caplog.text == ""
+
+
+def test_processed_and_skipped_together_are_unexpected(endpoint, credential):
+    endpoint[1].response = {**PROCESSED, "skipped": [{"type": "weight"}]}
+    assert asyncio.run(_sink(endpoint).push(READING)) == SyncRetryable(
+        "unexpected response"
+    )
 
 
 @pytest.mark.parametrize(

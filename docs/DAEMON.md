@@ -148,13 +148,13 @@ is configured. A different output path starts a separate export.
 
 ## SQLite and sync
 
-The store uses WAL and versioned migrations. The current schema version is 4.
+The store uses WAL and versioned migrations. The current schema version is 5.
 
 | Table | Contents |
 | --- | --- |
 | `readings` | Reading ID, opaque device ID, UTC timestamp, local date, kilograms, optional impedance, source, origin, timestamp estimate flag, dedupe key, and creation time. |
 | `import_state` | Path, file identity, byte offset, size, consumed prefix fingerprint, and last run. |
-| `sync_outbox` | One row per sink, local date, and metric: counted reading ID and value, delivery state, retry schedule, last error code, last synced value, and lease. |
+| `sync_outbox` | One row per sink, local date, and metric: counted reading ID, value, and payload fingerprint; delivery state; retry schedule; last error code; last synced value; and lease. |
 | `sync_log` | Delivery outcomes and times by sink, day, and metric. |
 | `jsonl_export_state` | Per output path: file identity, byte offset, last exported reading ID, and any pending reading ID. |
 
@@ -165,8 +165,8 @@ Deduplication applies across origins. A local day's counted reading is its
 earliest one, even if a backfill later discovers it.
 
 Sync sinks receive counted daily readings. They have separate outboxes, so
-one destination's retries do not delay another's. If an earlier reading
-changes the day's counted value, sync queues a correction. Use
+one destination's retries do not delay another's. If the counted reading's
+weight, timestamp, ID, or source changes, sync queues a correction. Use
 `daemon sync --once` to deliver due rows, `daemon sinks` to check health, and
 `daemon retry --sink NAME [--day YYYY-MM-DD]` to requeue failed rows.
 See [Sync sinks](../README.md#sync-sinks) for the adapter interface.
@@ -192,7 +192,7 @@ example uses synthetic paths and dates:
       "enabled": true,
       "active": false
     },
-    "store": {"path": "/path/to/readings.sqlite", "exists": true, "schema_version": 4},
+    "store": {"path": "/path/to/readings.sqlite", "exists": true, "schema_version": 5},
     "readings": {
       "counts_by_origin": {"live": 1, "history": 0, "import": 0},
       "last_reading": {"measured_at_utc": "2030-01-03T01:02:00.123000+00:00", "local_date": "2030-01-02"}

@@ -10,6 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
+from decimal import Decimal, DecimalException
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
@@ -29,6 +30,7 @@ from ..errors import ScaleError
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 BEARER = re.compile(r"\bBearer\s+[^\s,;]+", re.IGNORECASE)
+PLAIN_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def redact(text: str, key: str) -> str:
@@ -165,6 +167,57 @@ def _contains(items: object, payload: dict) -> bool:
     )
 
 
+def _matches_entry_date(value: object, expected_day: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    if PLAIN_DAY.fullmatch(value):
+        return value == expected_day
+    if len(value) < 12 or not PLAIN_DAY.fullmatch(value[:10]) or value[10] not in "Tt ":
+        return False
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    day = stamp.date()
+    if stamp.tzinfo is not None:
+        try:
+            if stamp.astimezone(UTC).date() != day:
+                # The driver can represent the same instant on either
+                # calendar day. Do not infer the original date in this case.
+                return True
+        except OverflowError:
+            return True
+    return day.isoformat() == expected_day
+
+
+def _matches_weight(value: object, expected_kg: float) -> bool:
+    if type(value) not in (int, float, str):
+        return False
+    try:
+        weight = Decimal(str(value))
+        return weight.is_finite() and abs(
+            weight - Decimal(str(expected_kg))
+        ) <= Decimal("0.01")
+    except (DecimalException, ValueError):
+        return False
+
+
+def _processed_weight(item: object, payload: dict) -> bool:
+    if not isinstance(item, dict) or set(item) != {"type", "status", "data"}:
+        return False
+    if item["type"] != "weight" or item["status"] != "success":
+        return False
+    row = item["data"]
+    return (
+        isinstance(row, dict)
+        and ("weight" not in row or _matches_weight(row["weight"], payload["value"]))
+        and (
+            "entry_date" not in row
+            or _matches_entry_date(row["entry_date"], payload["date"])
+        )
+    )
+
+
 def _write_error(error: object) -> bool:
     if isinstance(error, dict):
         error = error.get("error") or error.get("message")
@@ -282,11 +335,20 @@ class SparkyFitnessSink:
             if all(_write_error(error) for error in errors):
                 return self._retry("server write failed")
             return self._permanent("entry rejected")
-        if _contains(data.get("processed"), payload):
-            return SyncOk()
-        if _contains(data.get("skipped"), payload):
+        processed, skipped = data.get("processed", []), data.get("skipped", [])
+        if not isinstance(processed, list) or not isinstance(skipped, list):
+            return self._retry("unexpected response")
+        if processed:
+            if (
+                not skipped
+                and len(processed) == 1
+                and _processed_weight(processed[0], payload)
+            ):
+                return SyncOk()
+            return self._retry("unexpected response")
+        if _contains(skipped, payload):
             return self._permanent("entry skipped")
-        return self._retry("invalid response")
+        return self._retry("unexpected response")
 
     async def push(self, reading: DayReading) -> SyncResult:
         try:

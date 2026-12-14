@@ -322,11 +322,11 @@ Bluetooth quiet hours. Failed rows can be requeued with `daemon retry`;
 omit `--day` to requeue all failed rows for that sink.
 
 The outbox tracks the earliest reading of each local day separately for
-each sink. An earlier reading that changes the counted weight queues a
-correction. Retryable failures back off, and permanent failures remain visible
-until the value changes or you retry them. Delivery can repeat if a worker
-stops after the destination accepts a push but before that success is saved
-locally.
+each sink. A change to the counted reading's weight, timestamp, ID, or source
+queues a correction. Retryable failures back off, and permanent failures remain
+visible until the counted reading changes or you retry them. Delivery can
+repeat if a worker stops after the destination accepts a push but before that
+success is saved locally.
 
 To implement a sink, provide a `name` and
 `async def push(self, reading: DayReading) -> SyncResult`. Return `SyncOk`,

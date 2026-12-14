@@ -2,7 +2,9 @@ import asyncio
 import fcntl
 import json
 import os
+import sqlite3
 import stat
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -19,7 +21,7 @@ from renpho_scale.daemon.config import (
 )
 from renpho_scale.daemon.exporter import export_jsonl
 from renpho_scale.daemon.loop import Daemon
-from renpho_scale.daemon.store import ExportState, Store
+from renpho_scale.daemon.store import MIGRATIONS, ExportState, Store
 
 ZONE = ZoneInfo("UTC")
 NOW = datetime(2030, 1, 25, 13, 30, 0, 123456, tzinfo=UTC)
@@ -37,6 +39,54 @@ def _insert(store, origin="live", *, when=NOW, impedance=500):
         source={"live": "live_lock", "history": "stored", "import": "import"}[origin],
         origin=origin,
     )
+
+
+@pytest.mark.parametrize("old_ops", [False, True], ids=["sync-v4", "ops-v4"])
+def test_v4_stores_upgrade_with_both_sync_and_export(tmp_path, old_ops):
+    database = tmp_path / "readings.sqlite"
+    output = (tmp_path / "example-export.jsonl").resolve()
+    with closing(sqlite3.connect(database)) as db, db:
+        for migration in (*MIGRATIONS[:3], MIGRATIONS[4 if old_ops else 3]):
+            for statement in migration:
+                db.execute(statement)
+        db.execute("PRAGMA user_version=4")
+        reading = db.execute(
+            """
+            INSERT INTO readings (
+                device_id, measured_at_utc, local_date, weight_kg, impedance_ohm,
+                source, origin, time_estimated, dedupe_key, created_at
+            ) VALUES ('scale-example', ?, ?, 63.123, 500, 'live_lock', 'live', 0, 'example', ?)
+            """,
+            (NOW.isoformat(), NOW.date().isoformat(), NOW.isoformat()),
+        )
+        if old_ops:
+            output.write_bytes(FIRST_LINE)
+            info = output.stat()
+            db.execute(
+                """
+                INSERT INTO jsonl_export_state (
+                    path, inode, device, byte_offset, last_reading_id
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    str(output),
+                    info.st_ino,
+                    info.st_dev,
+                    info.st_size,
+                    reading.lastrowid,
+                ),
+            )
+
+    with Store(database, ZONE, clock=lambda: NOW) as store:
+        assert export_jsonl(output, store) == (0 if old_ops else 1)
+        assert export_jsonl(output, store) == 0
+        assert output.read_bytes() == FIRST_LINE
+        store.prepare_sync({"example": 30}, NOW)
+        job = store.claim_sync("example", NOW, NOW)
+        assert job is not None and job.payload_fingerprint
+        assert store.finish_sync(job, "synced", NOW)
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (5,)
 
 
 def test_append_fsync_file_mode_excludes_import_and_resumes(tmp_path, monkeypatch):
