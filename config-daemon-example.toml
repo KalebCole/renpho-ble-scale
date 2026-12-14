@@ -1,0 +1,17 @@
+# Copy this file to a location of your choice and pass it with --config.
+# Relative paths are resolved relative to this file.
+store_path = "example-state/readings.sqlite"
+timezone = "America/Los_Angeles"
+unit = "lb"
+# device = "scale-example"
+dedupe_tolerance_seconds = 600
+
+[quiet_window]
+enabled = true
+start = "05:00"
+end = "10:00"
+
+[import]
+# path = "example-measurements.jsonl"
+weight_unit = "kg"
+interval_seconds = 600

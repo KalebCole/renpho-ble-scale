@@ -6,7 +6,7 @@ import os
 import sys
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from contextlib import aclosing
+from contextlib import AbstractContextManager, AsyncExitStack, aclosing, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -114,6 +114,22 @@ class SessionResult:
     reason: str
 
 
+def _frame_trace(index: int, on_frame: FrameObserver | None):
+    if on_frame is None:
+        return None
+    loop = asyncio.get_running_loop()
+    origin = loop.time()
+
+    def trace(direction, data):
+        on_frame(
+            FrameEvent(
+                index, direction, round((loop.time() - origin) * 1000, 3), data.hex()
+            )
+        )
+
+    return trace
+
+
 async def _run_session(
     active: Transport,
     target: Target,
@@ -127,20 +143,11 @@ async def _run_session(
     state = ReadingState(target.device)
     reading = None
     reason = "disconnect"
-    loop = asyncio.get_running_loop()
-    origin = loop.time()
-
-    def trace(direction, data):
-        on_frame(
-            FrameEvent(
-                index, direction, round((loop.time() - origin) * 1000, 3), data.hex()
-            )
-        )
 
     try:
         async with asyncio.timeout_at(deadline):
             async with active.notifications(
-                target, unit=unit, trace=trace if on_frame is not None else None
+                target, unit=unit, trace=_frame_trace(index, on_frame)
             ) as packets:
                 async with asyncio.timeout(None if keep_open else READ_TIMEOUT):
                     async for data in packets:
@@ -191,6 +198,7 @@ async def history(
     device: str | None = None,
     unit: Unit = "lb",
     transport: Transport | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> list[Measurement]:
     """Read stored records without acknowledging them; return oldest first."""
     _validate_timeout(timeout)
@@ -203,7 +211,7 @@ async def history(
         async with asyncio.timeout_at(deadline):
             async with active.notifications(target, unit=unit) as packets:
                 async for data in packets:
-                    stored.feed(data, datetime.now(UTC))
+                    stored.feed(data, datetime.now(UTC) if clock is None else clock())
                     if stored.complete:
                         break
     except TimeoutError:
@@ -245,6 +253,46 @@ class _Recent:
         return True
 
 
+async def _watch_live_session(
+    active: Transport,
+    target: Target,
+    deadline: float | None,
+    unit: Unit,
+    index: int,
+    on_frame: FrameObserver | None,
+) -> AsyncIterator[Measurement]:
+    state = ReadingState(target.device, include_stored=False)
+    reading = None
+    loop = asyncio.get_running_loop()
+    limit = loop.time() + READ_TIMEOUT
+    deadline = limit if deadline is None else min(limit, deadline)
+    if loop.time() >= deadline:
+        return
+    async with AsyncExitStack() as stack:
+        try:
+            async with asyncio.timeout_at(deadline):
+                packets = await stack.enter_async_context(
+                    active.notifications(
+                        target, unit=unit, trace=_frame_trace(index, on_frame)
+                    )
+                )
+            while loop.time() < deadline:
+                # The timeout belongs to the task awaiting this packet. Leave
+                # its scope before yielding control to the caller.
+                async with asyncio.timeout_at(deadline):
+                    data = await anext(packets, None)
+                if data is None:
+                    break
+                if reading is None:
+                    reading = state.feed(data)
+                    if reading is not None:
+                        yield reading
+        except TimeoutError:
+            pass
+    if reading is None and state.settled is not None:
+        yield state.settled
+
+
 async def watch(
     timeout: float | None = None,
     *,
@@ -252,8 +300,16 @@ async def watch(
     unit: Unit = "lb",
     transport: Transport | None = None,
     on_frame: FrameObserver | None = None,
+    session_scope: Callable[[int, Device], AbstractContextManager[None]] | None = None,
+    live_only: bool = False,
 ) -> AsyncIterator[Measurement]:
-    """Continuously scan and yield usable readings, omitting repeats within five minutes."""
+    """Continuously scan and yield usable readings, omitting repeats within five minutes.
+
+    With live_only, stored frames are only reported to on_frame. The connection
+    stays open after a live reading until disconnect or timeout, and session
+    errors propagate to the caller. session_scope can track each connection's
+    device and lifetime, including sessions that do not yield a reading.
+    """
     _validate_timeout(timeout)
     _validate_unit(unit)
     active = transport or BleakTransport()
@@ -270,15 +326,29 @@ async def watch(
                 return
             raise
         index += 1
-        try:
-            result = await _run_session(
-                active, target, deadline, unit, on_frame, index=index
-            )
-        except ScaleError as error:
-            if error.code != "session_failed":
-                raise
-            await asyncio.sleep(0)
-            continue
+        with (
+            nullcontext()
+            if session_scope is None
+            else session_scope(index, target.device)
+        ):
+            if live_only:
+                async with aclosing(
+                    _watch_live_session(active, target, deadline, unit, index, on_frame)
+                ) as stream:
+                    async for reading in stream:
+                        if recent.accept(loop.time(), reading):
+                            yield reading
+                await asyncio.sleep(0)
+                continue
+            try:
+                result = await _run_session(
+                    active, target, deadline, unit, on_frame, index=index
+                )
+            except ScaleError as error:
+                if error.code != "session_failed":
+                    raise
+                await asyncio.sleep(0)
+                continue
         if result.reading and recent.accept(loop.time(), result.reading):
             yield result.reading
         else:

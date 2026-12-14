@@ -15,3 +15,9 @@ dist/
 
 # Diagnostic captures can contain personal readings.
 *.jsonl
+
+# Local daemon stores can contain personal readings.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
