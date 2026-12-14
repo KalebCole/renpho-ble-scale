@@ -8,7 +8,7 @@ from conftest import FRAMES
 
 from renpho_scale import Device, Measurement, ScaleError, discover, measure, watch
 from renpho_scale.api import _Recent, capture_session
-from renpho_scale.protocol import start_frame
+from renpho_scale.protocol import decode_frame, encode_frame, start_frame
 from renpho_scale.transport import Target
 
 SCALE = Target(Device("scale-one", "R-A009"), object())
@@ -315,3 +315,58 @@ def test_history_returns_empty_when_scale_reports_no_records():
     transport = FakeTransport([FRAMES["empty_history_status"], None])
     assert asyncio.run(history(1, transport=transport)) == []
     assert transport.closed == 1
+
+
+def _with_weight(frame_name: str, offset: int, hundredths_kg: int) -> bytes:
+    frame = decode_frame(FRAMES[frame_name])
+    payload = bytearray(frame.payload)
+    payload[offset : offset + 4] = hundredths_kg.to_bytes(4, "big")
+    return encode_frame(frame.command, bytes(payload))
+
+
+@pytest.mark.parametrize(
+    ("frame_name", "offset"),
+    [("locked", 1), ("stored_recent", 0), ("extended", 3), ("settling", 1)],
+)
+@pytest.mark.parametrize("operation", ["measure", "watch"])
+def test_session_rejects_weights_over_300_kg(frame_name, offset, operation):
+    packet = _with_weight(frame_name, offset, 30_001)
+    packets = (
+        [packet] * 3 + [FRAMES["status_short"]]
+        if frame_name == "settling"
+        else [packet]
+    )
+    transport = FakeTransport(packets)
+
+    if operation == "measure":
+        with pytest.raises(ScaleError) as error:
+            asyncio.run(measure(transport=transport))
+        assert error.value.code == "session_failed"
+    else:
+
+        async def collect():
+            return [reading async for reading in watch(0.03, transport=transport)]
+
+        assert asyncio.run(collect()) == []
+    assert transport.closed == 1
+
+
+def test_measure_accepts_exactly_300_kg():
+    transport = FakeTransport([_with_weight("locked", 1, 30_000)])
+    reading = asyncio.run(measure(transport=transport))
+    assert (reading.source, reading.weight_kg) == ("live_lock", 300)
+
+
+def test_history_skips_weights_over_300_kg():
+    from renpho_scale import history
+
+    transport = FakeTransport(
+        [
+            _with_weight("stored_recent", 0, 30_001),
+            _with_weight("stored_recent", 0, 30_000),
+        ]
+    )
+    records = asyncio.run(history(transport=transport))
+    assert [(record.source, record.weight_kg) for record in records] == [
+        ("stored", 300)
+    ]

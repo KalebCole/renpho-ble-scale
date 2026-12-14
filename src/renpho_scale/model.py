@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
+MAX_WEIGHT_KG = 300
+
 
 @dataclass(frozen=True, slots=True)
 class Device:

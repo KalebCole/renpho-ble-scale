@@ -142,7 +142,9 @@ to wait for a reading after that, subject to the overall caller deadline.
 A disconnect can take up to 5 additional seconds to clean up. An unsolicited
 status or callback is not required for completion.
 
-The client accepts readings of at least 10 kg from valid `55 AA` frames.
+Live sessions accept readings from 10 kg through 300 kg, inclusive, from
+valid `55 AA` frames. History accepts positive stored weights up to the same
+300 kg ceiling.
 The JSON `source` indicates which rule completed the session:
 
 | Source | Condition |

@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 
-from .model import Device, Measurement
+from .model import MAX_WEIGHT_KG, Device, Measurement
 from .protocol import FrameError, decode
 
 MIN_WEIGH_IN_KG = 10
@@ -29,7 +29,7 @@ class ReadingState:
         if kind not in ("live", "stored", "extended"):
             return None
         weight = frame["weight_kg"]
-        if weight <= 0:
+        if not 0 < weight <= MAX_WEIGHT_KG:
             return None
 
         if kind == "live" and not frame["stable"]:
