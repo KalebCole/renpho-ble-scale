@@ -1,11 +1,12 @@
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import bleak
 import pytest
 from conftest import FRAMES
 
-from renpho_scale import Device, ScaleError, history, measure
+from renpho_scale import Device, ScaleError, history, measure, watch_devices
 from renpho_scale.protocol import NOTIFY_UUID, SERVICE_UUID, WRITE_UUID
 from renpho_scale.transport import BleakTransport, Target, _identify
 
@@ -144,8 +145,6 @@ def test_doctor_translates_backend_errors(monkeypatch):
 
 @pytest.mark.parametrize("first", [True, False])
 def test_bleak_scan_keeps_first_match_or_latest_rssi_sample(monkeypatch, first):
-    from contextlib import asynccontextmanager
-
     from renpho_scale import transport
 
     closed = []
@@ -167,4 +166,37 @@ def test_bleak_scan_keeps_first_match_or_latest_rssi_sample(monkeypatch, first):
     monkeypatch.setattr(transport, "_scanner", scanner)
     [target] = asyncio.run(BleakTransport().scan(0.01, first=first))
     assert target.device.rssi_dbm == (-60 if first else -74)
+    assert closed == [True]
+
+
+@pytest.mark.parametrize(("startup_delay", "expected_samples"), [(0.2, 1), (0.65, 0)])
+def test_watch_devices_deadline_includes_scanner_startup(
+    monkeypatch, startup_delay, expected_samples
+):
+    from renpho_scale import transport
+
+    closed = []
+
+    @asynccontextmanager
+    async def scanner(callback, *, repeated):
+        try:
+            await asyncio.sleep(startup_delay)
+            device = SimpleNamespace(name=None, address="synthetic-native")
+            sample = SimpleNamespace(local_name="R-A009", service_uuids=[], rssi=-60)
+            callback(device, sample)
+            yield
+        finally:
+            closed.append(True)
+
+    async def collect():
+        return [sample async for sample in watch_devices(0.4)]
+
+    async def with_watchdog():
+        # Leave room for scheduler jitter without allowing a fresh scan budget
+        # after either slow startup.
+        return await asyncio.wait_for(collect(), timeout=0.52)
+
+    monkeypatch.setattr(transport, "_scanner", scanner)
+    samples = asyncio.run(with_watchdog())
+    assert len(samples) == expected_samples
     assert closed == [True]

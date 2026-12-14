@@ -154,6 +154,10 @@ class BleakTransport:
     async def advertisements(
         self, timeout: float, *, selector: str | None = None
     ) -> AsyncIterator[Target]:
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        deadline = started_at + timeout
+        startup_limit = started_at + 5
         pending: asyncio.Queue[Target] = asyncio.Queue(maxsize=256)
 
         def detection(device, advertisement):
@@ -165,10 +169,16 @@ class BleakTransport:
 
         try:
             async with AsyncExitStack() as stack:
-                async with asyncio.timeout(5):
-                    await stack.enter_async_context(_scanner(detection, repeated=True))
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + timeout
+                startup = asyncio.timeout_at(min(deadline, startup_limit))
+                try:
+                    async with startup:
+                        await stack.enter_async_context(
+                            _scanner(detection, repeated=True)
+                        )
+                except TimeoutError:
+                    if startup.expired() and deadline <= startup_limit:
+                        return
+                    raise
                 while loop.time() < deadline:
                     try:
                         async with asyncio.timeout_at(deadline):
