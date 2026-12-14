@@ -183,7 +183,7 @@ example uses synthetic paths and dates:
   "ok": true,
   "operation": "daemon.status",
   "result": {
-    "version": "0.1.0",
+    "version": "0.2.1",
     "config_path": "/path/to/config.toml",
     "quiet_window": {
       "timezone": "America/Los_Angeles",
