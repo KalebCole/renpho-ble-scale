@@ -22,7 +22,7 @@ def test_store_migrates_reopens_and_creates_private_files(tmp_path):
     with Store(path, ZONE) as store:
         assert store.insert_measurement(_reading(), "live")
         with sqlite3.connect(path) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (2,)
+            assert db.execute("PRAGMA user_version").fetchone() == (4,)
             assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
@@ -36,7 +36,7 @@ def test_store_migrates_reopens_and_creates_private_files(tmp_path):
 def test_store_does_not_open_a_newer_schema(tmp_path):
     path = tmp_path / "readings.sqlite"
     with sqlite3.connect(path) as db:
-        db.execute("PRAGMA user_version=3")
+        db.execute("PRAGMA user_version=5")
     db.close()
     with pytest.raises(sqlite3.DatabaseError, match="Unsupported"):
         Store(path, ZONE)

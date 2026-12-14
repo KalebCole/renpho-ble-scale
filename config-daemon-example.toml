@@ -15,3 +15,19 @@ end = "10:00"
 # path = "example-measurements.jsonl"
 weight_unit = "kg"
 interval_seconds = 600
+
+# [[sinks]]
+# name = "example"
+# type = "sparkyfitness"
+# enabled = true
+# backfill_days = 30
+# base_url = "https://fitness.example.invalid"
+# keychain_service = "example-fitness"
+# timeout_seconds = 15
+# source = "renpho-scale"
+
+# [[sinks]]
+# name = "example-dry-run"
+# type = "memory"
+# enabled = true
+# backfill_days = 30

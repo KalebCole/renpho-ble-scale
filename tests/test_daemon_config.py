@@ -49,7 +49,7 @@ def test_config_resolves_paths_and_ignores_unknown_sections(tmp_path):
         weight_unit = "lb"
         interval_seconds = 60
 
-        [[sinks]]
+        [[future_settings]]
         name = "example"
         """
     )

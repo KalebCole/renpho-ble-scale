@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import math
-from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 
@@ -15,6 +15,7 @@ from ..transport import Transport
 from .config import Config
 from .importer import import_jsonl
 from .store import Clock, Counts, Store, utc_now
+from .sync import SyncSink, SyncWorker
 
 LOG = logging.getLogger(__name__)
 WATCH_SECONDS = 30 * 60
@@ -58,12 +59,19 @@ class Daemon:
         clock: Clock = utc_now,
         transport: Transport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        sinks: Iterable[SyncSink] = (),
     ):
         self.config = config
         self.store = store
         self.clock = clock
         self.transport = transport
         self.sleep = sleep
+        self.worker = SyncWorker(
+            store,
+            sinks,
+            backfill_days={sink.name: sink.backfill_days for sink in config.sinks},
+            clock=clock,
+        )
 
     def _quiet(self) -> tuple[bool, float | None]:
         return self.config.quiet_window.status(self.clock(), self.config.timezone)
@@ -160,6 +168,16 @@ class Daemon:
             await self.sleep(delay)
 
     async def run(self, stop_event: asyncio.Event) -> RunCounts:
+        if not self.worker.sinks:
+            return await self._collect(stop_event)
+        async with asyncio.TaskGroup() as tasks:
+            sync = tasks.create_task(self.worker.run(stop_event))
+            try:
+                return await self._collect(stop_event)
+            finally:
+                sync.cancel()
+
+    async def _collect(self, stop_event: asyncio.Event) -> RunCounts:
         counts = RunCounts()
         backoff = 1
         while not stop_event.is_set():
