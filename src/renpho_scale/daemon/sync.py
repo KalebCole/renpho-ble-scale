@@ -84,9 +84,10 @@ def build_sinks(config: "Config") -> list[SyncSink]:
         try:
             module, exported_name = SINK_TYPES[settings.type].split(":")
             factory = getattr(import_module(module), exported_name)
-            sink = factory(
-                name=settings.name, config_dir=config.config_dir, **settings.options
-            )
+            options = settings.options.copy()
+            if getattr(factory, "uses_daemon_timezone", False):
+                options["local_timezone"] = config.timezone
+            sink = factory(name=settings.name, config_dir=config.config_dir, **options)
             if not isinstance(sink, SyncSink) or sink.name != settings.name:
                 raise TypeError
         except Exception:  # noqa: BLE001
