@@ -107,7 +107,7 @@ def _parser() -> Parser:
             )
         if name == "daemon":
             actions = sub.add_subparsers(dest="daemon_command", required=True)
-            for action in ("run", "import", "backfill"):
+            for action in ("run", "import", "backfill", "sync", "sinks", "retry"):
                 command = actions.add_parser(action, allow_abbrev=False)
                 command.add_argument("--config", type=Path, metavar="FILE")
                 command.add_argument(
@@ -119,6 +119,15 @@ def _parser() -> Parser:
                     command.add_argument(
                         "--timeout", type=float, default=60, metavar="SECONDS"
                     )
+                if action == "sync":
+                    command.add_argument(
+                        "--once",
+                        action="store_true",
+                        help="drain due rows once (the default)",
+                    )
+                if action == "retry":
+                    command.add_argument("--sink", required=True, metavar="NAME")
+                    command.add_argument("--day", metavar="YYYY-MM-DD")
     return parser
 
 

@@ -4,12 +4,14 @@ import asyncio
 import signal
 import sqlite3
 from dataclasses import asdict
+from datetime import date
 
 from ..errors import ScaleError
 from .config import load_config
 from .importer import check_import_path, import_jsonl
 from .loop import Daemon
 from .store import Store
+from .sync import SyncWorker, build_sinks, check_health
 
 
 async def _run_until_signal(daemon: Daemon) -> dict:
@@ -28,7 +30,9 @@ async def _run_until_signal(daemon: Daemon) -> dict:
 
 async def execute(args) -> dict:
     config = load_config(args.config)
-    importing = args.daemon_command == "import"
+    action = args.daemon_command
+    importing = action == "import"
+    sinks = build_sinks(config) if action in ("run", "sync", "sinks") else []
     path = (
         args.path if importing and args.path is not None else config.import_config.path
     )
@@ -45,7 +49,52 @@ async def execute(args) -> dict:
             config.store_path,
             config.timezone,
             tolerance_seconds=config.dedupe_tolerance_seconds,
+            sync_sinks=tuple(sink.name for sink in config.sinks if sink.enabled),
         ) as store:
+            if action == "sinks":
+                health = await asyncio.gather(*(check_health(sink) for sink in sinks))
+                checks = {
+                    sink.name: result
+                    for sink, result in zip(sinks, health, strict=True)
+                }
+                return {
+                    "sinks": [
+                        {
+                            "name": sink.name,
+                            "type": sink.type,
+                            "enabled": sink.enabled,
+                            "healthy": checks.get(sink.name),
+                            **store.sync_status(sink.name),
+                        }
+                        for sink in config.sinks
+                    ]
+                }
+            if action == "sync":
+                worker = SyncWorker(
+                    store,
+                    sinks,
+                    backfill_days={
+                        sink.name: sink.backfill_days for sink in config.sinks
+                    },
+                )
+                return {
+                    name: asdict(counts)
+                    for name, counts in (await worker.drain_once()).items()
+                }
+            if action == "retry":
+                if args.sink not in {sink.name for sink in config.sinks}:
+                    raise ScaleError("invalid_request", "Unknown sink name.")
+                day = None
+                if args.day is not None:
+                    try:
+                        day = date.fromisoformat(args.day)
+                        if day.isoformat() != args.day:
+                            raise ValueError
+                    except ValueError:
+                        raise ScaleError(
+                            "invalid_request", "Day must use YYYY-MM-DD."
+                        ) from None
+                return {"sink": args.sink, "requeued": store.retry_sync(args.sink, day)}
             if importing:
                 try:
                     return asdict(
@@ -53,8 +102,8 @@ async def execute(args) -> dict:
                     )
                 except (OSError, RuntimeError, ValueError):
                     raise ScaleError("daemon_import_failed") from None
-            daemon = Daemon(config, store)
-            if args.daemon_command == "backfill":
+            daemon = Daemon(config, store, sinks=sinks)
+            if action == "backfill":
                 return asdict(await daemon.backfill(args.timeout))
             return await _run_until_signal(daemon)
     except (OSError, sqlite3.Error):
