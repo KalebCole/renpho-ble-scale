@@ -1,5 +1,6 @@
 """SQLite storage and deduplication for daemon readings."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -19,6 +20,7 @@ Origin = Literal["live", "history", "import"]
 Source = Literal["live_lock", "stored", "extended", "settled", "import"]
 
 IMPORT_PREFIX_MIGRATION = "ALTER TABLE import_state ADD COLUMN prefix_sha256 TEXT"
+SYNC_PAYLOAD_MIGRATION = "ALTER TABLE sync_outbox ADD COLUMN payload_fingerprint TEXT"
 
 MIGRATIONS = (
     (
@@ -81,6 +83,7 @@ MIGRATIONS = (
         )
         """,
     ),
+    (SYNC_PAYLOAD_MIGRATION,),
 )
 
 
@@ -92,6 +95,21 @@ def _utc_text(value: datetime) -> str:
     if value.utcoffset() is None:
         raise ValueError("An offset is required.")
     return value.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _weight_payload_fingerprint(reading: sqlite3.Row) -> str:
+    payload = (
+        reading["local_date"],
+        "weight",
+        float(reading["weight_kg"]),
+        "kg",
+        _utc_text(datetime.fromisoformat(reading["measured_at_utc"])),
+        reading["source"],
+        reading["id"],
+    )
+    return hashlib.sha256(
+        json.dumps(payload, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _make_private_dirs(path: Path) -> None:
@@ -122,6 +140,7 @@ class SyncJob:
     measured_at: datetime
     source: str
     claim_token: str = field(repr=False)
+    payload_fingerprint: str = field(repr=False)
 
 
 @dataclass
@@ -356,32 +375,67 @@ class Store:
                     self._queue_day(sink, self.first_reading(day), timestamp)
 
     def _queue_day(self, sink: str, reading: sqlite3.Row, now: str) -> None:
+        day = reading["local_date"]
+        fingerprint = _weight_payload_fingerprint(reading)
+        current = self._db.execute(
+            """
+            SELECT reading_id, value, status, updated_at, payload_fingerprint
+            FROM sync_outbox WHERE sink = ? AND local_date = ? AND metric = 'weight'
+            """,
+            (sink, day),
+        ).fetchone()
+        if current is not None:
+            if current["payload_fingerprint"] == fingerprint:
+                return
+            if (
+                current["payload_fingerprint"] is None
+                and current["reading_id"] == reading["id"]
+                and current["value"] == reading["weight_kg"]
+                and not self._legacy_payload_changed(sink, day, current)
+            ):
+                # Adopt the current payload for an unchanged pre-migration row.
+                self._db.execute(
+                    """
+                    UPDATE sync_outbox SET payload_fingerprint = ?
+                    WHERE sink = ? AND local_date = ? AND metric = 'weight'
+                    """,
+                    (fingerprint, sink, day),
+                )
+                return
         self._db.execute(
             """
             INSERT INTO sync_outbox (
                 sink, local_date, metric, reading_id, value, status, attempts,
-                next_attempt_at, updated_at
-            ) VALUES (?, ?, 'weight', ?, ?, 'pending', 0, ?, ?)
+                next_attempt_at, updated_at, payload_fingerprint
+            ) VALUES (?, ?, 'weight', ?, ?, 'pending', 0, ?, ?, ?)
             ON CONFLICT(sink, local_date, metric) DO UPDATE SET
                 reading_id = excluded.reading_id,
                 value = excluded.value,
-                status = CASE WHEN value != excluded.value THEN 'pending' ELSE status END,
-                attempts = CASE WHEN value != excluded.value THEN 0 ELSE attempts END,
-                next_attempt_at = CASE WHEN value != excluded.value
-                    THEN excluded.next_attempt_at ELSE next_attempt_at END,
-                last_error = CASE WHEN value != excluded.value THEN NULL ELSE last_error END,
-                updated_at = excluded.updated_at
-            WHERE reading_id != excluded.reading_id
+                status = 'pending',
+                attempts = 0,
+                next_attempt_at = excluded.next_attempt_at,
+                last_error = NULL,
+                updated_at = excluded.updated_at,
+                payload_fingerprint = excluded.payload_fingerprint
             """,
-            (
-                sink,
-                reading["local_date"],
-                reading["id"],
-                reading["weight_kg"],
-                now,
-                now,
-            ),
+            (sink, day, reading["id"], reading["weight_kg"], now, now, fingerprint),
         )
+
+    def _legacy_payload_changed(
+        self, sink: str, day: str, current: sqlite3.Row
+    ) -> bool:
+        if current["status"] not in ("synced", "failed"):
+            return False
+        last_attempt = self._db.execute(
+            """
+            SELECT MAX(ts) FROM sync_log
+            WHERE sink = ? AND local_date = ? AND metric = 'weight' AND outcome = ?
+            """,
+            (sink, day, current["status"]),
+        ).fetchone()[0]
+        # Older stores moved the reading ID without requeuing same-weight
+        # corrections. An update newer than the recorded outcome needs delivery.
+        return last_attempt is not None and current["updated_at"] > last_attempt
 
     def claim_sync(self, sink: str, cutoff: datetime, now: datetime) -> SyncJob | None:
         """Lease one due row so another worker cannot push it concurrently."""
@@ -422,6 +476,7 @@ class Store:
                 datetime.fromisoformat(row["measured_at_utc"]),
                 row["source"],
                 token,
+                row["payload_fingerprint"],
             )
 
     def finish_sync(
@@ -436,7 +491,7 @@ class Store:
         key = (job.sink, job.local_date.isoformat(), job.metric)
         timestamp = _utc_text(now)
         with self._transaction():
-            # A backfill can change the counted value while push is in flight.
+            # A backfill can change the counted reading while push is in flight.
             # Keep the newer row pending when that happens.
             changed = (
                 self._db.execute(
@@ -446,7 +501,7 @@ class Store:
                     synced_value = CASE WHEN ? = 'synced' THEN ? ELSE synced_value END,
                     updated_at = ?
                 WHERE sink = ? AND local_date = ? AND metric = ?
-                    AND reading_id = ? AND claim_token = ?
+                    AND payload_fingerprint = ? AND claim_token = ?
                 """,
                     (
                         status,
@@ -456,7 +511,7 @@ class Store:
                         str(job.value),
                         timestamp,
                         *key,
-                        job.reading_id,
+                        job.payload_fingerprint,
                         job.claim_token,
                     ),
                 ).rowcount

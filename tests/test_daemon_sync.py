@@ -5,6 +5,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -84,11 +85,17 @@ def test_v1_store_migrates_with_existing_readings(tmp_path):
         assert result["example"].synced == 1
         assert sink.pushes[0].value == EXAMPLE_WEIGHT
         assert store.count() == 1
-    assert fetch(path, "PRAGMA user_version") == [(3,)]
+    assert fetch(path, "PRAGMA user_version") == [(4,)]
 
 
-@pytest.mark.parametrize("old_sync", [False, True], ids=["core-v2", "sync-v2"])
-def test_v2_stores_upgrade_preserving_checkpoints_and_delivery(tmp_path, old_sync):
+@pytest.mark.parametrize(
+    ("old_sync", "shifted"),
+    [(False, False), (True, False), (True, True)],
+    ids=["core-v2", "sync-v2", "sync-v2-with-uncorrected-reading"],
+)
+def test_v2_stores_upgrade_preserving_checkpoints_and_delivery(
+    tmp_path, old_sync, shifted
+):
     source = (tmp_path / "example.jsonl").resolve()
     timestamp = NOW.isoformat()
     contents = (
@@ -139,7 +146,7 @@ def test_v2_stores_upgrade_preserving_checkpoints_and_delivery(tmp_path, old_syn
                     reading.lastrowid,
                     EXAMPLE_WEIGHT,
                     str(EXAMPLE_WEIGHT),
-                    timestamp,
+                    (NOW + timedelta(seconds=1)).isoformat() if shifted else timestamp,
                 ),
             )
             db.execute(
@@ -164,10 +171,12 @@ def test_v2_stores_upgrade_preserving_checkpoints_and_delivery(tmp_path, old_syn
         assert store.count() == 1
         sink = InMemorySink("example")
         result = asyncio.run(SyncWorker(store, (sink,)).drain_once())
-        assert result["example"].synced == (0 if old_sync else 1)
+        assert result["example"].synced == (0 if old_sync and not shifted else 1)
         assert store.sync_status("example") == {"pending": 0, "synced": 1, "failed": 0}
-    assert fetch(path, "PRAGMA user_version") == [(3,)]
-    assert fetch(path, "SELECT outcome FROM sync_log") == [("synced",)]
+    assert fetch(path, "PRAGMA user_version") == [(4,)]
+    assert fetch(path, "SELECT outcome FROM sync_log") == [("synced",)] * (
+        2 if shifted else 1
+    )
 
 
 def test_core_does_not_import_adapter_at_import_or_config_validation(tmp_path):
@@ -260,7 +269,9 @@ def test_config_rejects_invalid_sinks(tmp_path, config, message):
         load_config(path)
 
 
-def test_outbox_seeds_each_sink_and_sends_only_when_counted_value_changes(tmp_path):
+def test_outbox_seeds_each_sink_and_resends_same_weight_with_an_earlier_timestamp(
+    tmp_path,
+):
     path = tmp_path / "readings.sqlite"
     with Store(path, ZONE, clock=lambda: NOW) as store:
         assert save(store, NOW - timedelta(days=35))
@@ -278,8 +289,18 @@ def test_outbox_seeds_each_sink_and_sends_only_when_counted_value_changes(tmp_pa
         worker = SyncWorker(store, (first, second), backfill_days={"second": 1})
         result = asyncio.run(worker.drain_once())
         assert (result["first"].synced, result["second"].synced) == (0, 1)
-        assert save(store, NOW - timedelta(hours=1), EXAMPLE_WEIGHT, "history")
-        assert asyncio.run(worker.drain_once())["first"].synced == 0
+        earlier = NOW - timedelta(hours=1)
+        assert save(store, earlier, EXAMPLE_WEIGHT, "history")
+        assert store.sync_status("first")["pending"] == 1
+        assert store.sync_status("second")["pending"] == 1
+        result = asyncio.run(worker.drain_once())
+        assert (result["first"].synced, result["second"].synced) == (1, 1)
+        assert first.pushes[-1].value == second.pushes[-1].value == EXAMPLE_WEIGHT
+        assert first.pushes[-1].measured_at == second.pushes[-1].measured_at == earlier
+        assert first.pushes[-1].reading_id != first.pushes[-2].reading_id
+        assert first.pushes[-1].source == second.pushes[-1].source == "stored"
+        result = asyncio.run(worker.drain_once())
+        assert (result["first"].synced, result["second"].synced) == (0, 0)
         assert save(store, NOW - timedelta(hours=2), 62.12, "history")
         result = asyncio.run(worker.drain_once())
         assert (result["first"].synced, result["second"].synced) == (1, 1)
@@ -295,6 +316,47 @@ def test_outbox_seeds_each_sink_and_sends_only_when_counted_value_changes(tmp_pa
         ("first", DAY, "weight"),
         ("second", DAY, "weight"),
     ]
+
+
+@pytest.mark.parametrize("change", ["source", "measured_at_utc"])
+def test_outbox_requeues_changed_payload_at_same_reading_id(tmp_path, change):
+    path = tmp_path / "readings.sqlite"
+    with Store(path, ZONE, clock=lambda: NOW) as store:
+        assert save(store)
+        store.prepare_sync({"example": 30}, NOW)
+        job = store.claim_sync("example", NOW, NOW)
+        assert job is not None
+
+        with closing(sqlite3.connect(path)) as db, db:
+            if change == "source":
+                db.execute(
+                    "UPDATE readings SET source = 'stored' WHERE id = ?",
+                    (job.reading_id,),
+                )
+            else:
+                db.execute(
+                    "UPDATE readings SET measured_at_utc = ? WHERE id = ?",
+                    ((NOW - timedelta(minutes=5)).isoformat(), job.reading_id),
+                )
+        store.prepare_sync({"example": 30}, NOW)
+        assert not store.finish_sync(job, "synced", NOW)
+        assert store.sync_status("example")["pending"] == 1
+
+        sink = InMemorySink("example")
+        worker = SyncWorker(store, (sink,))
+        assert asyncio.run(worker.drain_once())["example"].synced == 1
+        pushed = sink.pushes[0]
+        assert pushed.reading_id == job.reading_id
+        assert pushed.value == job.value
+        if change == "source":
+            assert pushed.source == "stored"
+        else:
+            assert pushed.measured_at == NOW - timedelta(minutes=5)
+        query = "SELECT payload_fingerprint, updated_at, attempts FROM sync_outbox"
+        current = fetch(path, query)
+        assert current[0][0] != job.payload_fingerprint
+        assert asyncio.run(worker.drain_once())["example"].synced == 0
+        assert fetch(path, query) == current
 
 
 def test_retry_delay_honors_clock_jitter_and_server_delay(tmp_path):
@@ -418,7 +480,7 @@ def test_sink_exception_saves_class_only(tmp_path, caplog):
     assert "private diagnostic" not in caplog.text
 
 
-def test_failed_value_stays_failed_until_changed_and_no_seed_skips_history(tmp_path):
+def test_failed_payload_stays_failed_until_changed_and_no_seed_skips_history(tmp_path):
     with Store(tmp_path / "readings.sqlite", ZONE, clock=lambda: NOW) as store:
         assert save(store, NOW - timedelta(days=1))
         sink = InMemorySink("example", results=[SyncPermanent("rejected")])
@@ -428,12 +490,15 @@ def test_failed_value_stays_failed_until_changed_and_no_seed_skips_history(tmp_p
 
         assert save(store)
         assert asyncio.run(worker.drain_once())["example"].failed == 1
-        assert save(store, NOW - timedelta(hours=1), EXAMPLE_WEIGHT, "history")
         assert asyncio.run(worker.drain_once())["example"].synced == 0
         assert store.sync_status("example")["failed"] == 1
+        earlier = NOW - timedelta(hours=1)
+        assert save(store, earlier, EXAMPLE_WEIGHT, "history")
+        assert asyncio.run(worker.drain_once())["example"].synced == 1
         assert save(store, NOW - timedelta(hours=2), 62.12, "history")
         assert asyncio.run(worker.drain_once())["example"].synced == 1
-        assert [reading.value for reading in sink.pushes] == [63.12, 62.12]
+        assert [reading.value for reading in sink.pushes] == [63.12, 63.12, 62.12]
+        assert sink.pushes[1].measured_at == earlier
 
 
 def test_cli_sync_sinks_and_retry_use_counts_and_dates_only(
